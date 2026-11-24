@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cut">
+<meta name="theme-color" content="#0b6e4f">
+<link rel="manifest" href="manifest.json">
+<title>ソフトテニス試合分析</title>
+<style>
+:root{--g:#0b6e4f;--me:#1565c0;--op:#c62828;--bg:#f5f6f7;--card:#fff;--tx:#222;--mu:#777}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;background:var(--bg);color:var(--tx);-webkit-tap-highlight-color:transparent}
+header{background:var(--g);color:#fff;padding:12px 16px;display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:5}
+header h1{font-size:17px;margin:0;flex:1}
+header button{background:rgba(255,255,255,.18);color:#fff;border:0;border-radius:8px;padding:6px 10px;font-size:14px}
+main{max-width:720px;margin:0 auto;padding:12px}
+.card{background:var(--card);border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+h2{font-size:15px;margin:0 0 10px}
+label{display:block;font-size:13px;color:var(--mu);margin:8px 0 4px}
+input,select{width:100%;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:8px;background:#fff}
+.row{display:flex;gap:8px}.row>*{flex:1}
+.btn{display:block;width:100%;padding:12px;border:0;border-radius:10px;font-size:16px;font-weight:600;background:var(--g);color:#fff;margin-top:12px}
+.btn.sub{background:#e0e0e0;color:#333}
+.list-item{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #eee}
+.list-item:last-child{border:0}
+.list-item .t{flex:1}.list-item small{color:var(--mu)}
+.badge{font-weight:700;padding:3px 8px;border-radius:6px;font-size:13px}
+.win{background:#e3f2fd;color:var(--me)}.lose{background:#ffebee;color:var(--op)}.live{background:#fff3e0;color:#e65100}
+.score{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;text-align:center}
+.score .nm{font-size:13px;font-weight:600}.score .g{font-size:38px;font-weight:800}
+.score .p{font-size:22px;font-weight:700;color:#444}
+.me{color:var(--me)}.op{color:var(--op)}
+.srv{font-size:12px;color:#e65100;font-weight:700;min-height:16px}
+.seg{display:flex;gap:6px;margin:6px 0}
+.seg button{flex:1;padding:10px 4px;border:2px solid #ccc;background:#fff;border-radius:8px;font-size:14px;font-weight:600}
+.seg button.on{border-color:var(--g);background:#e8f5e9}
+.players{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.players button{padding:12px 4px;border:2px solid #ccc;background:#fff;border-radius:10px;font-size:14px;font-weight:600}
+.players button.m.on{border-color:var(--me);background:#e3f2fd}
+.players button.o.on{border-color:var(--op);background:#ffebee}
+.shots{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.shots button{padding:13px 2px;border:0;border-radius:10px;font-size:14px;font-weight:600;color:#fff}
+.shots.w button{background:#2e7d32}.shots.e button{background:#757575}
+.shots button:disabled{opacity:.3}
+.df{width:100%;padding:10px;border:2px dashed #999;background:#fff;border-radius:10px;font-size:14px;font-weight:600;margin-top:6px}
+.log{font-size:13px;max-height:220px;overflow:auto}
+.log div{padding:4px 0;border-bottom:1px dotted #ddd}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:6px 4px;border-bottom:1px solid #eee;text-align:center}
+th:first-child,td:first-child{text-align:left}
+.bar{height:10px;border-radius:5px;background:#eee;overflow:hidden;display:flex}
+.bar i{display:block;height:100%}
+.kv{display:flex;justify-content:space-between;align-items:center;padding:6px 0;font-size:14px;border-bottom:1px solid #f0f0f0}
+.kv b{font-size:16px}
+.flow{display:flex;flex-wrap:wrap;gap:3px}
+.flow span{width:18px;height:18px;border-radius:4px;font-size:10px;display:flex;align-items:center;justify-content:center;color:#fff}
+.hint{font-size:12px;color:var(--mu)}
+.tabs{display:flex;gap:6px;margin-bottom:12px}
+.tabs button{flex:1;padding:10px;border:0;border-radius:10px;background:#e0e0e0;font-weight:600;font-size:14px}
+.tabs button.on{background:var(--g);color:#fff}
+#vbox{position:sticky;top:50px;z-index:4;background:#000;max-width:720px;margin:0 auto}
+#vbox video{width:100%;max-height:42vh;display:block}
+.seg.rally button{font-size:13px}
+.cands{display:flex;flex-wrap:wrap;gap:6px}
+.cands button{padding:8px 10px;border:2px solid #ccc;background:#fff;border-radius:8px;font-size:13px}
+.cands button.on{border-color:var(--g);background:#e8f5e9}
+.scene{display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid #eee;font-size:13px;cursor:pointer}
+</style>
+</head>
+<body>
+<header><button id="back" hidden>←</button><h1 id="title">ソフトテニス試合分析</h1><button id="hbtn" hidden></button></header>
+<div id="vbox" hidden><video id="vid" controls playsinline preload="metadata"></video></div>
+<main id="app"></main>
+<script src="analyzer.js"></script>
+<script>
+// ===== データ =====
+const KEY='stn-matches-v1';
+let matches=JSON.parse(localStorage.getItem(KEY)||'[]');
+const save=()=>localStorage.setItem(KEY,JSON.stringify(matches));
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const SHOTS=['サーブ','レシーブ','ストローク','ボレー','スマッシュ','ロブ'];
+const other=s=>s==='m'?'o':'m';
+
+// 1ポイント = {side:'m'|'o'(打った側), pl:0|1|null(0=前衛,1=後衛), res:'win'|'err', shot, sv:1|2(何本目のサーブで入ったか)}
+function pname(m,side,pl){
+  if(pl==null)return side==='m'?m.myTeam||'自分たち':m.opTeam||'相手';
+  const n=(side==='m'?m.my:m.op)[pl];
+  return n||((side==='m'?'自':'相手')+(pl===0?'前衛':'後衛'));
+}
+const winner=p=>p.res==='win'?p.side:other(p.side);
+
+// 試合の状態を全ポイントから計算
+function calc(m){
+  const need=(m.games+1)/2, finalAt=(m.games-1)/2;
+  let g={m:0,o:0},pt={m:0,o:0},gi=0,games=[],cur=[],done=null;
+  const isFinal=()=>g.m===finalAt&&g.o===finalAt;
+  const serverOf=(gi,pi,fin)=>{let s=gi%2===0?m.first:other(m.first);if(fin&&Math.floor(pi/2)%2===1)s=other(s);return s};
+  m.points.forEach((p,i)=>{
+    const fin=isFinal();
+    p._srv=serverOf(gi,cur.length,fin);p._g=gi;
+    const w=winner(p);pt[w]++;cur.push(p);
+    const target=fin?7:4;
+    if(pt[w]>=target&&pt[w]-pt[other(w)]>=2){
+      g[w]++;games.push({win:w,srv:fin?'final':p._srv,pts:{...pt},final:fin});
+      pt={m:0,o:0};cur=[];gi++;
+      if(g[w]>=need)done=w;
+    }
+  });
+  const fin=!done&&isFinal();
+  return {g,pt,games,done,final:fin,server:done?null:serverOf(gi,cur.length,fin),gi};
+}
+function ptLabel(st){
+  const a=st.pt.m,b=st.pt.o,t=st.final?6:3;
+  if(a>=t&&b>=t){if(a===b)return['デュース',''];return a>b?['アドバンテージ','']:['','アドバンテージ']}
+  return[String(a),String(b)];
+}
+
+// ===== 画面 =====
+let view={name:'list'};
+function go(v){view=v;render();window.scrollTo(0,0)}
+function header(title,back,btn){
+  $('#title').textContent=title;$('#back').hidden=!back;$('#back').onclick=back||null;
+  $('#hbtn').hidden=!btn;if(btn){$('#hbtn').textContent=btn[0];$('#hbtn').onclick=btn[1]}
+}
+function render(){({list:vList,new:vNew,rec:vRec,ana:vAna})[view.name]()}
+
+function vList(){
+  showVideo(null);
+  header('ソフトテニス試合分析',null,['書き出し',exportAll]);
+  const items=matches.slice().reverse().map(m=>{
+    const st=calc(m);
+    const b=st.done?`<span class="badge ${st.done==='m'?'win':'lose'}">${st.done==='m'?'勝':'負'} ${st.g.m}-${st.g.o}</span>`:`<span class="badge live">記録中 ${st.g.m}-${st.g.o}</span>`;
+    return `<div class="list-item" data-id="${m.id}"><div class="t"><b>vs ${esc(m.opTeam||'相手')}</b><br><small>${esc(m.date)} ${esc(m.event)}・${esc(pname(m,'m',0))}/${esc(pname(m,'m',1))}</small></div>${b}</div>`;
+  }).join('');
+  $('#app').innerHTML=`<button class="btn" id="nb">＋ 新しい試合を記録</button>
+  <div class="card" style="margin-top:12px"><h2>試合一覧</h2>${items||'<p class="hint">まだ試合がありません。</p>'}</div>
+  ${matches.length?`<div class="card"><h2>通算</h2>${totalSummary()}</div>`:''}`;
+  $('#nb').onclick=()=>go({name:'new'});
+  document.querySelectorAll('.list-item').forEach(el=>el.onclick=()=>{
+    const m=matches.find(x=>x.id===el.dataset.id);go({name:calc(m).done?'ana':'rec',id:m.id})});
+}
+function totalSummary(){
+  let w=0,l=0,pw=0,pa=0;
+  matches.forEach(m=>{const st=calc(m);if(st.done==='m')w++;else if(st.done==='o')l++;m.points.forEach(p=>{pa++;if(winner(p)==='m')pw++})});
+  return `<div class="kv">勝敗<b>${w}勝 ${l}敗</b></div><div class="kv">ポイント取得率<b>${pa?Math.round(pw/pa*100):0}%</b></div>`;
+}
+
+function vNew(){
+  showVideo(null);
+  header('新しい試合',()=>go({name:'list'}));
+  const last=matches[matches.length-1]||{};
+  const today=new Date().toISOString().slice(0,10);
+  $('#app').innerHTML=`<div class="card">
+  <div class="row"><div><label>日付</label><input id="f-date" type="date" value="${today}"></div>
+  <div><label>ゲーム数</label><select id="f-games"><option value="5">5ゲーム</option><option value="7" selected>7ゲーム</option><option value="9">9ゲーム</option><option value="3">3ゲーム</option></select></div></div>
+  <label>大会・練習試合名</label><input id="f-event" placeholder="例: 秋季リーグ">
+  <h2 style="margin-top:14px" class="me">自分たち</h2>
+  <div class="row"><div><label>前衛</label><input id="f-m0" value="${esc(last.my?.[0]||'')}"></div><div><label>後衛</label><input id="f-m1" value="${esc(last.my?.[1]||'')}"></div></div>
+  <h2 style="margin-top:14px" class="op">相手</h2>
+  <label>チーム・学校名</label><input id="f-opt">
+  <div class="row"><div><label>前衛</label><input id="f-o0"></div><div><label>後衛</label><input id="f-o1"></div></div>
+  <label>最初のサーブ</label><select id="f-first"><option value="m">自分たち</option><option value="o">相手</option></select>
+  <button class="btn" id="start">記録を始める</button></div>`;
+  $('#start').onclick=()=>{
+    const v=id=>$('#f-'+id).value.trim();
+    const m={id:Date.now().toString(36),date:v('date'),event:v('event'),games:+v('games'),my:[v('m0'),v('m1')],op:[v('o0'),v('o1')],opTeam:v('opt'),first:v('first'),points:[]};
+    matches.push(m);save();go({name:'rec',id:m.id});
+  };
+}
+
+let sel=null,sv=1,rally=null,startMark=null,candIdx=null;
+const RALLY=['クロス展開','逆クロス展開','右ストレート展開','左ストレート展開'];
+// ===== 動画 =====（動画ファイルは保存しない。試合ごとにファイル名だけ覚える）
+let vfile=null,vurl=null,vMatch=null;
+const vid=()=>$('#vid');
+const fmt=t=>t==null?'':`${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,'0')}`;
+function setVideo(m,file){if(vurl)URL.revokeObjectURL(vurl);vfile=file;vurl=URL.createObjectURL(file);vMatch=m.id;m.video={name:file.name};save();vid().src=vurl}
+function showVideo(m){const on=!!(vurl&&m&&vMatch===m.id);$('#vbox').hidden=!on;if(!on)vid().pause()}
+const vOn=m=>!!(vurl&&vMatch===m.id);
+function seek(t){if(!vurl)return;vid().currentTime=Math.max(0,t||0);vid().play();window.scrollTo(0,0)}
+document.addEventListener('keydown',e=>{
+  if(!vurl||$('#vbox').hidden||/INPUT|SELECT|TEXTAREA/.test(e.target.tagName))return;
+  const v=vid();
+  if(e.key===' '){e.preventDefault();v.paused?v.play():v.pause()}
+  else if(e.key==='ArrowLeft'){e.preventDefault();v.currentTime-=5}
+  else if(e.key==='ArrowRight'){e.preventDefault();v.currentTime+=5}
+  else if(e.key==='s'||e.key==='S'){startMark=v.currentTime;render()}
+});
+function videoCard(m){
+  if(!vOn(m))return `<div class="card"><h2>動画から記録する（任意）</h2>${m.video?`<p class="hint">前回の動画「${esc(m.video.name)}」をもう一度選んでください（動画はアプリに保存されません）。</p>`:'<p class="hint">試合動画を選ぶと、再生しながら記録でき、あとで場面に飛べます。動画はこの端末の中だけで扱います。</p>'}<input type="file" id="vf" accept="video/*"></div>`;
+  const cands=(m.cands||[]).map((c,i)=>({...c,i})).filter(c=>!c.used);
+  const an=window.STNAnalyzer?`<button class="btn sub" id="auto">${m.cands?'もう一度自動で候補を出す':'自動でポイントの候補を出す'}</button>`:'';
+  return `<div class="card"><h2>動画</h2>
+   <div class="seg"><button id="mark">ポイント開始を記録（S）</button></div>
+   <p class="hint">開始: ${startMark!=null?fmt(startMark):'未記録（前のポイントの終わりから）'}　／ スペース=再生・停止、←→=5秒移動</p>
+   ${an}
+   ${cands.length?`<h2 style="margin-top:12px">自動の候補（残り${cands.length}）</h2><div class="cands">${cands.slice(0,40).map(c=>`<button data-c="${c.i}" class="${candIdx===c.i?'on':''}">${fmt(c.start)}${c.serveIn===false?' 1st×':c.serveIn?' 1st○':''}</button>`).join('')}</div><p class="hint">候補を押すとその場面へ飛びます。見て確かめてから下で記録してください。</p>`:''}
+  </div>`;
+}
+function bindVideo(m){
+  const f=$('#vf');if(f)f.onchange=()=>{if(f.files[0]){setVideo(m,f.files[0]);showVideo(m);render()}};
+  const mk=$('#mark');if(mk)mk.onclick=()=>{startMark=vid().currentTime;render()};
+  document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>{const c=m.cands[+b.dataset.c];candIdx=+b.dataset.c;startMark=c.start;if(c.serveIn!=null)sv=c.serveIn?1:2;seek(c.start);render()});
+  const au=$('#auto');if(au)au.onclick=async()=>{
+    au.disabled=true;
+    try{const r=await window.STNAnalyzer.detectPoints(vfile,{onProgress:x=>au.textContent='解析中… '+Math.round(x*100)+'%'});
+      m.cands=r.map(c=>({start:c.start,end:c.end,serveIn:c.serveIn??null,conf:c.conf??null,used:false}));save();candIdx=null}
+    catch(e){alert('自動解析に失敗しました: '+e.message)}
+    render();
+  };
+  document.querySelectorAll('[data-seek]').forEach(el=>{if(el.dataset.seek!=='')el.onclick=()=>seek(+el.dataset.seek)});
+}
+
+function vRec(){
+  const m=matches.find(x=>x.id===view.id);
+  const st=calc(m),[pa,pb]=ptLabel(st);
+  showVideo(m);
+  header('記録',()=>go({name:'list'}),['分析',()=>go({name:'ana',id:m.id})]);
+  const srvTxt=s=>st.server===s?'● サーブ':'';
+  const pb_=(side,pl)=>`<button class="${side} ${sel&&sel.side===side&&sel.pl===pl?'on':''}" data-s="${side}" data-p="${pl}">${esc(pname(m,side,pl))}<br><small>${pl===0?'前衛':'後衛'}</small></button>`;
+  const dis=sel?'':'disabled';
+  const shots=cls=>`<div class="shots ${cls}">${SHOTS.map(s=>`<button ${dis} data-shot="${s}" data-res="${cls==='w'?'win':'err'}">${s}</button>`).join('')}</div>`;
+  const log=m.points.slice(-30).reverse().map((p,i)=>{
+    const n=m.points.length-i;const w=winner(p);
+    return `<div data-seek="${p.vs??''}" ${p.vs!=null?'style="cursor:pointer"':''}><span class="${w==='m'?'me':'op'}">●</span> ${n}. ${esc(pname(m,p.side,p.pl))} ${p.shot}${p.res==='win'?'で決め':'ミス'}${p.sv===2&&!p.df?'（2nd）':''}${p.rally?'・'+p.rally:''}${p.vs!=null?` <small class="hint">▶${fmt(p.vs)}</small>`:''}</div>`}).join('');
+  $('#app').innerHTML=`<div class="card"><div class="score">
+   <div><div class="nm me">${esc(m.myTeam||'自分たち')}</div><div class="srv">${srvTxt('m')||"&nbsp;"}</div><div class="g me">${st.g.m}</div><div class="p">${pa||"&nbsp;"}</div></div>
+   <div class="hint">${st.final?'ファイナル':'G'+(st.gi+1)}<br>${m.games}G</div>
+   <div><div class="nm op">${esc(m.opTeam||'相手')}</div><div class="srv">${srvTxt('o')||"&nbsp;"}</div><div class="g op">${st.g.o}</div><div class="p">${pb||"&nbsp;"}</div></div>
+  </div></div>
+  ${st.done?'':videoCard(m)}
+  ${st.done?`<div class="card"><h2>試合終了：${st.done==='m'?'勝ち':'負け'} ${st.g.m}-${st.g.o}</h2><button class="btn" id="toana">分析を見る</button><button class="btn sub" id="undo">最後のポイントを取り消す</button></div>`:`
+  <div class="card">
+   <h2>① サーブ</h2>
+   <div class="seg"><button data-sv="1" class="${sv===1?'on':''}">1stで入った</button><button data-sv="2" class="${sv===2?'on':''}">2ndで入った</button></div>
+   <button class="df" id="df">ダブルフォルト</button>
+   <h2 style="margin-top:14px">② 展開（任意）</h2>
+   <div class="seg rally">${RALLY.map(r=>`<button data-r="${r}" class="${rally===r?'on':''}">${r.replace('展開','')}</button>`).join('')}</div>
+   <h2 style="margin-top:14px">③ 最後に打った人</h2>
+   <div class="players">${pb_('m',0)}${pb_('m',1)}${pb_('o',0)}${pb_('o',1)}</div>
+   <h2 style="margin-top:14px">④ 決め（得点）</h2>${shots('w')}
+   <h2 style="margin-top:14px">④ ミス（失点）</h2>${shots('e')}
+   <button class="btn sub" id="undo">↶ 1つ戻す</button>
+  </div>`}
+  <div class="card"><h2>記録（新しい順）</h2><div class="log">${log||'<span class="hint">まだありません</span>'}</div></div>`;
+  document.querySelectorAll('[data-sv]').forEach(b=>b.onclick=()=>{sv=+b.dataset.sv;render()});
+  document.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>{rally=rally===b.dataset.r?null:b.dataset.r;render()});
+  document.querySelectorAll('.players button').forEach(b=>b.onclick=()=>{sel={side:b.dataset.s,pl:+b.dataset.p};render()});
+  document.querySelectorAll('[data-shot]').forEach(b=>b.onclick=()=>{
+    add(m,{side:sel.side,pl:sel.pl,res:b.dataset.res,shot:b.dataset.shot,sv});
+  });
+  const df=$('#df');if(df)df.onclick=()=>add(m,{side:st.server,pl:null,res:'err',shot:'サーブ',sv:2,df:true});
+  const u=$('#undo');if(u)u.onclick=()=>{const p=m.points.pop();if(p&&p.cand!=null&&m.cands?.[p.cand])m.cands[p.cand].used=false;save();render()};
+  const ta=$('#toana');if(ta)ta.onclick=()=>go({name:'ana',id:m.id});
+  bindVideo(m);
+}
+function add(m,p){
+  p.t=Date.now();
+  if(rally&&!p.df)p.rally=rally;
+  if(vOn(m)){
+    const now=vid().currentTime,last=m.points[m.points.length-1];
+    p.vs=startMark??(last?.ve??Math.max(0,now-15));p.ve=now;
+    if(candIdx!=null&&m.cands?.[candIdx]){m.cands[candIdx].used=true;p.cand=candIdx}
+  }
+  m.points.push(p);save();sel=null;sv=1;rally=null;startMark=null;candIdx=null;
+  if(navigator.vibrate)navigator.vibrate(15);render();
+}
+
+let anaTab='sum';
+function vAna(){
+  const m=matches.find(x=>x.id===view.id);const st=calc(m);
+  header('分析',()=>go({name:'list'}),[st.done?'記録':'記録に戻る',()=>go({name:'rec',id:m.id})]);
+  showVideo(m);
+  const P=m.points,tot=P.length,won=P.filter(p=>winner(p)==='m').length;
+  const pct=(a,b)=>b?Math.round(a/b*100)+'%':'-';
+  // サーブ
+  const ms=P.filter(p=>p._srv==='m'),os=P.filter(p=>p._srv==='o');
+  const first=ms.filter(p=>p.sv===1),second=ms.filter(p=>p.sv===2&&!p.df),dfs=ms.filter(p=>p.df);
+  const rf=os.filter(p=>p.sv===1),rs=os.filter(p=>p.sv===2);
+  const wonOf=a=>a.filter(p=>winner(p)==='m').length;
+  // 選手別
+  const ppl=[['m',0],['m',1],['o',0],['o',1]];
+  const cnt=(side,pl,res,shot)=>P.filter(p=>p.side===side&&p.pl===pl&&p.res===res&&(!shot||p.shot===shot)).length;
+  const prow=([s,pl])=>{const w=cnt(s,pl,'win'),e=cnt(s,pl,'err');
+    return `<tr><td class="${s==='m'?'me':'op'}">${esc(pname(m,s,pl))}<br><small>${pl?'後衛':'前衛'}</small></td><td><b>${w}</b></td><td><b>${e}</b></td><td>${w-e>0?'+':''}${w-e}</td></tr>`};
+  const shotTbl=(side,res)=>`<table><tr><th>ショット</th><th>${esc(pname(m,side,0))}</th><th>${esc(pname(m,side,1))}</th></tr>${SHOTS.map(s=>{const a=cnt(side,0,res,s),b=cnt(side,1,res,s);return a+b?`<tr><td>${s}</td><td>${a}</td><td>${b}</td></tr>`:''}).join('')}</table>`;
+  // 得点の内訳
+  const myWin=P.filter(p=>p.side==='m'&&p.res==='win').length,opErr=P.filter(p=>p.side==='o'&&p.res==='err').length;
+  const myErr=P.filter(p=>p.side==='m'&&p.res==='err').length,opWin=P.filter(p=>p.side==='o'&&p.res==='win').length;
+  // ゲームごとの流れ
+  const byG=[];P.forEach(p=>{(byG[p._g]=byG[p._g]||[]).push(p)});
+  const flow=byG.map((ps,i)=>{const gm=st.games[i];
+    return `<div class="kv" style="display:block"><div style="display:flex;justify-content:space-between"><span>G${i+1} ${gm&&gm.final?'ファイナル':(ps[0]._srv==='m'?'自サーブ':'相手サーブ')}</span>${gm?`<span class="badge ${gm.win==='m'?'win':'lose'}">${gm.pts.m}-${gm.pts.o}</span>`:'<span class="badge live">途中</span>'}</div>
+    <div class="flow" style="margin-top:4px">${ps.map(p=>`<span style="background:${winner(p)==='m'?'var(--me)':'var(--op)'}" title="${esc(pname(m,p.side,p.pl))} ${p.shot}">${p.res==='win'?'決':'ミ'}</span>`).join('')}</div></div>`}).join('');
+  const bar=(a,b)=>`<div class="bar"><i style="width:${a/(a+b||1)*100}%;background:var(--me)"></i><i style="width:${b/(a+b||1)*100}%;background:var(--op)"></i></div>`;
+  const body={
+   sum:`<div class="card"><h2>${esc(m.date)} ${esc(m.event)} vs ${esc(m.opTeam||'相手')}</h2>
+     <div class="kv">ゲーム<b>${st.g.m} - ${st.g.o}${st.done?(st.done==='m'?'（勝）':'（負）'):'（途中）'}</b></div>
+     <div class="kv">ポイント<b>${won} - ${tot-won}</b></div>${bar(won,tot-won)}
+     <div class="kv">ポイント取得率<b>${pct(won,tot)}</b></div></div>
+    <div class="card"><h2>得点・失点の内訳</h2>
+     <div class="kv">自分たちの決め<b>${myWin}</b></div><div class="kv">相手のミス<b>${opErr}</b></div>
+     <div class="kv">自分たちのミス<b>${myErr}</b></div><div class="kv">相手の決め<b>${opWin}</b></div>
+     <p class="hint">得点のうち自分たちの決めは ${pct(myWin,won)}、失点のうち自分たちのミスは ${pct(myErr,tot-won)} です。</p></div>
+    <div class="card"><h2>サーブ・レシーブ</h2>
+     <div class="kv">自サーブ時の取得率<b>${pct(wonOf(ms),ms.length)}</b></div>
+     <div class="kv">1stサーブ確率<b>${pct(first.length,ms.length)}</b></div>
+     <div class="kv">1st時の取得率<b>${pct(wonOf(first),first.length)}</b></div>
+     <div class="kv">2nd時の取得率<b>${pct(wonOf(second),second.length)}</b></div>
+     <div class="kv">ダブルフォルト<b>${dfs.length}</b></div>
+     <div class="kv">レシーブ時の取得率<b>${pct(wonOf(os),os.length)}</b></div>
+     <div class="kv">　相手1st時 / 2nd時<b>${pct(wonOf(rf),rf.length)} / ${pct(wonOf(rs),rs.length)}</b></div></div>`,
+   pl:`<div class="card"><h2>選手別 決め・ミス</h2><table><tr><th>選手</th><th>決め</th><th>ミス</th><th>差</th></tr>${ppl.map(prow).join('')}</table>
+     <p class="hint">ダブルフォルトは選手を選ばずに記録するため、ここには入りません。</p></div>
+    <div class="card"><h2 class="me">自分たちの決め（ショット別）</h2>${shotTbl('m','win')}</div>
+    <div class="card"><h2 class="me">自分たちのミス（ショット別）</h2>${shotTbl('m','err')}</div>
+    <div class="card"><h2 class="op">相手の決め（ショット別）</h2>${shotTbl('o','win')}</div>`,
+   flow:`<div class="card"><h2>ゲームごとの流れ</h2><p class="hint">青=自分たちの得点、赤=相手の得点。「決」=決め、「ミ」=ミス。</p>${flow||'<p class="hint">まだありません</p>'}</div>
+    <div class="card"><button class="btn sub" id="csv">この試合をCSVで書き出す</button><button class="btn sub" id="del" style="color:#c62828">この試合を削除</button></div>`
+   ,rally:rallyTab(m,P,pct,wonOf)
+  }[anaTab];
+  $('#app').innerHTML=`<div class="tabs"><button data-t="sum" class="${anaTab==='sum'?'on':''}">まとめ</button><button data-t="pl" class="${anaTab==='pl'?'on':''}">選手別</button><button data-t="flow" class="${anaTab==='flow'?'on':''}">流れ</button><button data-t="rally" class="${anaTab==='rally'?'on':''}">展開・場面</button></div>${body}`;
+  document.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>{anaTab=b.dataset.t;render()});
+  const fs=$('#sf');if(fs)fs.onchange=()=>{sceneFilter=fs.value;render()};
+  const f=$('#vf');if(f)f.onchange=()=>{if(f.files[0]){setVideo(m,f.files[0]);render()}};
+  document.querySelectorAll('[data-seek]').forEach(el=>{if(el.dataset.seek!=='')el.onclick=()=>seek(+el.dataset.seek)});
+  const c=$('#csv');if(c)c.onclick=()=>download(`softtennis_${m.date}_${m.opTeam||'match'}.csv`,toCSV([m]));
+  const d=$('#del');if(d)d.onclick=()=>{if(confirm('この試合を削除しますか？')){matches=matches.filter(x=>x.id!==m.id);save();go({name:'list'})}};
+}
+
+let sceneFilter='myErr';
+function rallyTab(m,P,pct,wonOf){
+  const kinds=[...RALLY,null];
+  const rows=kinds.map(k=>{const a=P.filter(p=>(p.rally||null)===k&&!p.df);if(!a.length)return'';
+    const me=a.filter(p=>p.side==='m'&&p.res==='err').length,oe=a.filter(p=>p.side==='o'&&p.res==='err').length;
+    return `<tr><td>${k||'未記録'}</td><td>${a.length}</td><td><b>${pct(wonOf(a),a.length)}</b></td><td>${me}</td><td>${oe}</td></tr>`}).join('');
+  const F={myErr:['自分たちのミス',p=>p.side==='m'&&p.res==='err'],opWin:['相手の決め',p=>p.side==='o'&&p.res==='win'],myWin:['自分たちの決め',p=>p.side==='m'&&p.res==='win'],df:['ダブルフォルト',p=>p.df&&p._srv==='m'],all:['すべて',()=>true]};
+  RALLY.forEach(r=>F[r]=[r,p=>p.rally===r]);
+  const sc=P.map((p,i)=>({p,i})).filter(({p})=>F[sceneFilter][1](p));
+  const vc=!vOn(m)&&m.video?`<p class="hint">動画「${esc(m.video.name)}」を選ぶと場面に飛べます。</p><input type="file" id="vf" accept="video/*">`:'';
+  return `<div class="card"><h2>展開別</h2><table><tr><th>展開</th><th>本数</th><th>取得率</th><th>自ミス</th><th>相手ミス</th></tr>${rows||'<tr><td colspan="5" class="hint">まだありません</td></tr>'}</table>
+    <p class="hint">ダブルフォルトは除いています。</p></div>
+   <div class="card"><h2>場面を見返す</h2>${vc}
+    <select id="sf">${Object.entries(F).map(([k,[n]])=>`<option value="${k}" ${k===sceneFilter?'selected':''}>${n}</option>`).join('')}</select>
+    <div style="margin-top:8px">${sc.map(({p,i})=>`<div class="scene" data-seek="${vOn(m)&&p.vs!=null?p.vs:''}"><span>${i+1}. G${p._g+1} ${esc(pname(m,p.side,p.pl))} ${p.df?'ダブルフォルト':p.shot+(p.res==='win'?'で決め':'ミス')}${p.rally?'・'+p.rally:''}</span><span class="hint">${p.vs!=null?'▶'+fmt(p.vs):''}</span></div>`).join('')||'<p class="hint">該当なし</p>'}</div></div>`;
+}
+
+// ===== 書き出し =====
+function toCSV(ms){
+  const rows=[['日付','大会','相手','ゲーム','ポイント番号','サーブ側','サーブ','打った側','選手','ポジション','結果','ショット','得点側','展開','動画開始(秒)','動画終了(秒)']];
+  ms.forEach(m=>{calc(m);m.points.forEach((p,i)=>rows.push([m.date,m.event,m.opTeam,p._g+1,i+1,p._srv==='m'?'自':'相手',p.df?'DF':p.sv===1?'1st':'2nd',p.side==='m'?'自':'相手',pname(m,p.side,p.pl),p.pl==null?'':p.pl?'後衛':'前衛',p.res==='win'?'決め':'ミス',p.shot,winner(p)==='m'?'自':'相手',p.rally||'',p.vs!=null?p.vs.toFixed(1):'',p.ve!=null?p.ve.toFixed(1):'']))});
+  return '﻿'+rows.map(r=>r.map(v=>`"${String(v??'').replace(/"/g,'""')}"`).join(',')).join('\n');
+}
+function download(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'text/csv'}));a.download=name;a.click()}
+function exportAll(){if(!matches.length)return alert('試合がありません');download('softtennis_all.csv',toCSV(matches))}
+
+if('serviceWorker' in navigator&&location.protocol.startsWith('http'))navigator.serviceWorker.register('sw.js');
+render();
+</script>
+</body>
+</html>
