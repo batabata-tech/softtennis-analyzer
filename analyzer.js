@@ -28,12 +28,12 @@
     fallbackRate: 2,          // 再生取り込み時の再生速度（音が出る範囲で速く。Chrome/Safari は 2〜4 で可）
     streamLatencySec: 0,      // 再生取り込みの時刻補正（端末で打球時刻が一定にずれる場合に秒で指定）
     // --- 打球音の検出 ---
-    hpHz: 1500,               // 高域通過フィルタ。足音・声の低い成分・ボールのバウンド音を落とす
+    hpHz: 3000,               // 高域通過フィルタ。足音・声・歓声の低い成分を落とす（実動画で 1500→3000 に調整）
     hopSec: 0.005,            // 解析フレームの間隔（5ms）。窓は 2 フレーム分（10ms）
     bgBlockSec: 0.25,         // 背景雑音レベルを測るブロック長
     bgBlocks: 7,              // 背景 = 前後 bgBlocks ブロックの下位パーセンタイルの中央値
     bgPercentile: 0.2,
-    thresholdDb: 10,          // 背景より何 dB 大きければ打球音候補か
+    thresholdDb: 13,          // 背景より何 dB 大きければ打球音候補か（実動画で 10→13 に調整）
     attackDb: 8,              // 直前 attackSec からの立ち上がり（鋭さ）
     attackSec: 0.03,
     decayDb: 6,               // ピーク後 decaySec 以内にこれだけ下がること（短さ。声・歓声を除く）
@@ -45,7 +45,19 @@
     faultGapSec: 12,          // 1打だけのまとまりの後、これ以内に次のまとまりが来たら「1stフォルト→2nd」
     autoFaultGap: true,       // ラリー後の間隔（=ポイント間）の分布から faultGap を自動で狭める
     padBeforeSec: 1.5,        // ポイント開始 = 最初の打球 − padBefore
-    padAfterSec: 2.0          // ポイント終了 = 最後の打球 + padAfter
+    padAfterSec: 2.0,         // ポイント終了 = 最後の打球 + padAfter
+    // --- 映像の動き量（動画ファイルでは既定で使う。2026-11-29 の実動画で決めた値） ---
+    useVideo: 'auto',         // 'auto'=動画なら使う / true / false
+    motionIntervalSec: 0.5,   // 動き量を測る間隔
+    motionRoi: [0.39, 0.83],  // 動きを見る範囲（画面の高さの割合。空・スコア表示・手前の観客を除く）
+    motionPreSec: 3,          // サーブ前の「静か」を見る長さ
+    motionPostSec: 3,         // サーブ後の「動き出し」を見る長さ
+    motionQuietQ: 0.3,        // 静か = 試合全体の動き量の下位 30% 以下
+    motionRise: 1.2,          // 動き出し = 前の 1.2 倍以上
+    motionMinGapSec: 10,      // ポイントの開始どうしの最小間隔
+    motionFaultWin: [3, 9],   // 開始の 3〜9 秒後にもう一度「静か→動き出し」があれば 1st フォルト（2nd サーブ）とみなす
+    motionFaultRise: 1.5,
+    motionMaxPointSec: 45     // 1ポイントの最長
   };
 
   function merge(a, b) {
@@ -199,6 +211,7 @@
       parts.forEach(function (q) { q.hits.forEach(function (h) { hits.push(h); }); });
       var hconf = hits.reduce(function (s, h) { return s + h.conf; }, 0) / hits.length;
       pts.push({
+        serveAt: r2(hits[0].t),
         start: r2(Math.max(0, hits[0].t - p.padBeforeSec)),
         end: r2(hits[hits.length - 1].t + p.padAfterSec),
         hits: hits.map(function (h) { return r2(h.t); }),
@@ -234,7 +247,7 @@
     var pts = buildPoints(bursts, p);
     var out = pts.slice();
     Object.defineProperty(out, 'meta', { enumerable: false, value: {
-      hits: hits.length, bursts: bursts.length, faultGapSec: r2(pts.faultGapSec), params: p
+      hits: hits.length, bursts: bursts.length, faultGapSec: r2(pts.faultGapSec), params: p, hitList: hits
     } });
     return out;
   }
@@ -256,6 +269,74 @@
       else if (ratio > 1.2) q.conf = r2(Math.min(1, q.conf * 1.1));
       return q;
     });
+  }
+
+  /**
+   * 映像の動き量の列 [{t, motion}]（等間隔）から「サーブ＝ポイントの開始」を探す。
+   * 実際の試合動画では、サーブの直前は選手が構えて止まり（静か）、打った直後に一斉に動き出す。
+   * 「直前 motionPreSec が全体の下位 motionQuietQ 以下」かつ「直後 motionPostSec が直前の motionRise 倍以上」の時刻を、
+   * 強い順に motionMinGapSec 以上離して選ぶ。戻り値 [{t, score}]（時刻順）
+   */
+  function motionStarts(motion, p) {
+    var n = motion.length;
+    if (n < 4) return [];
+    var dt = (motion[n - 1].t - motion[0].t) / (n - 1) || 0.5;
+    var pre = Math.max(1, Math.round(p.motionPreSec / dt)), post = Math.max(1, Math.round(p.motionPostSec / dt));
+    var v = motion.map(function (m) { return m.motion; });
+    var cs = [0];
+    for (var i = 0; i < n; i++) cs.push(cs[i] + v[i]);
+    function avg(a, b) { a = Math.max(0, a); b = Math.min(n, b); return b > a ? (cs[b] - cs[a]) / (b - a) : 0; }
+    var lo = quantile(v, p.motionQuietQ) + 1e-9;
+    var c = [];
+    for (i = pre; i < n - post; i++) {
+      var a = avg(i - pre, i), b = avg(i, i + post);
+      if (a <= lo && b >= p.motionRise * (a + 1e-6)) c.push({ i: i, t: motion[i].t, score: b / (a + 1e-6) });
+    }
+    c.sort(function (x, y) { return y.score - x.score; });
+    var take = [];
+    c.forEach(function (x) { if (take.every(function (y) { return Math.abs(y.t - x.t) >= p.motionMinGapSec; })) take.push(x); });
+    take.sort(function (x, y) { return x.t - y.t; });
+    // 選ばれたのが 2nd サーブの方だった場合: 3〜9 秒前にも「静か→動き出し」があれば、そちらを開始（1st）にする
+    take.forEach(function (x) {
+      var earlier = c.filter(function (y) { return x.t - y.t >= p.motionFaultWin[0] && x.t - y.t <= p.motionFaultWin[1] && y.score >= p.motionFaultRise; });
+      if (earlier.length) {
+        var e = earlier.sort(function (u, w) { return w.score - u.score; })[0];
+        x.i = e.i; x.t = e.t; x.score = Math.max(x.score, e.score); x.forceSecond = true;
+      }
+    });
+    take.forEach(function (x) {
+      // 1st フォルトの目印: 少し後にもう一度「静か→動き出し」（2nd サーブ）
+      var second = !!x.forceSecond;
+      var lo2 = lo, w0 = x.i + Math.round(p.motionFaultWin[0] / dt), w1 = x.i + Math.round(p.motionFaultWin[1] / dt);
+      for (var j = w0; j <= Math.min(n - post, w1); j++) {
+        var a2 = avg(j - pre, j), b2 = avg(j, j + post);
+        if (second) break;
+        if (a2 <= lo2 && b2 >= p.motionFaultRise * (a2 + 1e-6)) { second = true; break; }
+      }
+      x.second = second;
+    });
+    return take.map(function (x) { return { t: x.t, score: Math.round(x.score * 100) / 100, second: x.second }; });
+  }
+
+  /**
+   * 映像の開始候補 + 音声の打球音 → ポイント列。
+   * start = 開始候補 − 1 秒、end = 次の開始の 1 秒前（最長 motionMaxPointSec）。hits = その間の打球音。
+   * serveIn = 開始の少し後にもう一度サーブの動きがあれば false、無ければ true（確からしさは低め）。
+   */
+  function pointsFromMotion(motion, hits, p) {
+    var st = motionStarts(motion, p);
+    var pts = st.map(function (s, k) {
+      var nx = st[k + 1] ? st[k + 1].t - 1 : Infinity;
+      var start = Math.max(0, s.t - 1), end = Math.min(nx, s.t + p.motionMaxPointSec);
+      var hs = (hits || []).filter(function (h) { return h.t >= start && h.t < end; });
+      return {
+        start: r2(start), end: r2(end), serveAt: r2(s.t),
+        hits: hs.map(function (h) { return r2(h.t); }),
+        serveIn: !s.second,
+        conf: r2(clamp(0.35 + 0.1 * Math.min(3, s.score - 1) + (hs.length ? 0.1 : 0), 0, 0.8))
+      };
+    });
+    return pts;
   }
 
   /** 2枚の縮小グレースケール画像の平均絶対差（0..255） */
@@ -382,6 +463,11 @@
     opts = opts || {};
     var onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : function () {};
     var p = merge(DEFAULTS, opts);
+    var isVideo = /^video\//.test(file.type || '') || /\.(mp4|mov|m4v|webm)$/i.test(file.name || '');
+    var useVideo = p.useVideo === 'auto' ? isVideo : !!p.useVideo;
+    var share = useVideo ? 0.4 : 1; // 進み具合: 音声 40%・映像 60%
+    var audioProg = onProgress;
+    onProgress = function (x) { audioProg(x * share); };
     var limit = p.maxDecodeBytes || (isMobile() ? 400e6 : 1200e6);
     var tooBig = file.size > limit;
     var A = tooBig ? Promise.reject(new Error('too big')) : decodeWhole(file, p.sampleRate, onProgress).then(function (a) {
@@ -402,55 +488,103 @@
         });
       });
     return run.then(function (pts) {
-      if (!opts.useVideo) { onProgress(1); return pts; }
-      return analyzeMotion(file, { intervalSec: opts.motionIntervalSec || 1, onProgress: function (x) { onProgress(0.9 + 0.1 * x); } })
-        .then(function (m) { var r = refineWithMotion(pts, m); Object.defineProperty(r, 'meta', { value: pts.meta }); onProgress(1); return r; })
-        .catch(function (e) { pts.meta.motionError = String(e && e.message || e); onProgress(1); return pts; });
+      if (!useVideo) { audioProg(1); return pts; }
+      return analyzeMotion(file, { intervalSec: p.motionIntervalSec, roi: p.motionRoi, onProgress: function (x) { audioProg(share + (1 - share) * x); } })
+        .then(function (m) {
+          var r = pointsFromMotion(m, pts.meta.hitList, p);
+          var meta = pts.meta; meta.method += '+motion'; meta.motionSamples = m.length; meta.audioPoints = pts.length;
+          Object.defineProperty(r, 'meta', { enumerable: false, value: meta });
+          audioProg(1); return r;
+        })
+        .catch(function (e) { pts.meta.motionError = String(e && e.message || e); audioProg(1); return pts; });
     });
   }
 
   /**
-   * 映像の動き量（任意・遅い）: intervalSec ごとに 64x36 に縮小したグレー画像の前フレームとの差。
-   * ベースライン後方の固定カメラなら、ラリー中は選手が大きく動くので値が上がる。
+   * 映像の動き量: intervalSec ごとに 64x36 に縮小したグレー画像の、前の時刻との差（roi の範囲だけ）。
+   * 音を消して速く再生しながら（既定 8 倍速）requestVideoFrameCallback で拾う。使えない端末では 1 枚ずつシークする（遅い）。
+   * ベースライン後方の固定カメラでは、サーブ直前に止まり・打つと一斉に動き出すのが一番はっきりした手がかりになる。
+   * 戻り値 [{t, motion}]（t は等間隔に並べ直したもの）
    */
   function analyzeMotion(file, opts) {
     opts = opts || {};
-    var step = opts.intervalSec || 1, W = 64, H = 36;
+    var step = opts.intervalSec || 0.5, W = 64, H = 36;
+    var roi = opts.roi || DEFAULTS.motionRoi, y0 = Math.floor(roi[0] * H), y1 = Math.ceil(roi[1] * H);
     var onProgress = opts.onProgress || function () {};
+    var rate = opts.rate || 8;
     return new Promise(function (resolve, reject) {
       var v = document.createElement('video');
-      v.muted = true; v.playsInline = true; v.preload = 'auto';
+      v.muted = true; v.playsInline = true; v.preload = 'auto'; v.setAttribute('playsinline', '');
       var url = URL.createObjectURL(file); v.src = url;
       var cv = document.createElement('canvas'); cv.width = W; cv.height = H;
       var g = cv.getContext('2d', { willReadFrequently: true });
-      var out = [], prev = null, t = 0;
+      var raw = [], prev = null, prevT = -1, finished = false;
+      function grab(t) {
+        g.drawImage(v, 0, 0, W, H);
+        var d = g.getImageData(0, y0, W, y1 - y0).data, gray = new Uint8Array(W * (y1 - y0));
+        for (var i = 0; i < gray.length; i++) gray[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
+        if (prev) {
+          // 間隔が空いた時はその分で割って、step あたりの量にそろえる
+          var k = Math.max(1, (t - prevT) / step);
+          raw.push({ t: t, motion: frameDiff(prev, gray) / k });
+        }
+        prev = gray; prevT = t;
+      }
+      function finish() {
+        if (finished) return; finished = true;
+        try { v.pause(); } catch (e) {}
+        URL.revokeObjectURL(url);
+        resolve(resample(raw, step, v.duration));
+      }
       v.onerror = function () { URL.revokeObjectURL(url); reject(new Error('映像を読めません')); };
       v.onloadeddata = function () {
         var dur = v.duration;
-        function next() {
-          if (t > dur) { URL.revokeObjectURL(url); resolve(out); return; }
-          v.currentTime = t;
+        if (typeof v.requestVideoFrameCallback === 'function' && !opts.seek) {
+          var onFrame = function (now, md) {
+            var t = md && md.mediaTime != null ? md.mediaTime : v.currentTime;
+            if (t - prevT >= step - 1e-3 || prevT < 0) grab(t);
+            onProgress(clamp(t / dur, 0, 1));
+            if (!finished) v.requestVideoFrameCallback(onFrame);
+          };
+          v.requestVideoFrameCallback(onFrame);
+          v.onended = finish;
+          v.playbackRate = rate;
+          v.play().catch(function (e) { URL.revokeObjectURL(url); reject(new Error('映像を再生できません: ' + e.message)); });
+          return;
         }
+        var t = 0;
         v.onseeked = function () {
-          g.drawImage(v, 0, 0, W, H);
-          var d = g.getImageData(0, 0, W, H).data, gray = new Uint8Array(W * H);
-          for (var i = 0; i < W * H; i++) gray[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
-          if (prev) out.push({ t: r2(t), motion: Math.round(frameDiff(prev, gray) * 100) / 100 });
-          prev = gray; onProgress(clamp(t / dur, 0, 1)); t += step; next();
+          grab(t); onProgress(clamp(t / dur, 0, 1)); t += step;
+          if (t > dur) finish(); else v.currentTime = t;
         };
-        next();
+        v.currentTime = 0;
       };
     });
   }
 
+  /** 不等間隔の [{t, motion}] を step 間隔に並べ直す（各区間の平均。空いた所は直前の値） */
+  function resample(raw, step, dur) {
+    var n = Math.floor((dur || (raw.length ? raw[raw.length - 1].t : 0)) / step);
+    var out = [], j = 0, last = 0;
+    for (var i = 1; i <= n; i++) {
+      var t = i * step, s = 0, c = 0;
+      while (j < raw.length && raw[j].t <= t + 1e-6) { s += raw[j].motion; c++; j++; }
+      if (c) last = s / c;
+      out.push({ t: r2(t), motion: Math.round(last * 100) / 100 });
+    }
+    return out;
+  }
+
   return {
-    version: '0.1.0',
+    version: '0.2.0',
     DEFAULTS: DEFAULTS,
     detectPoints: detectPoints,
     detectPointsFromSamples: detectPointsFromSamples,
     analyzeMotion: analyzeMotion,
     refineWithMotion: refineWithMotion,
+    pointsFromMotion: pointsFromMotion,
     core: {
+      motionStarts: motionStarts, resample: resample,
       highpassEnergy: highpassEnergy, onsetEnvelope: onsetEnvelope, pickHits: pickHits,
       groupBursts: groupBursts, estimateFaultGap: estimateFaultGap, buildPoints: buildPoints,
       pointsFromHopEnergy: pointsFromHopEnergy, frameDiff: frameDiff, merge: merge
