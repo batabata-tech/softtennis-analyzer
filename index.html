@@ -360,21 +360,41 @@ function vAutoNew(){
   const today=new Date().toISOString().slice(0,10);
   const ok=!!window.STNAnalyzer;
   $('#app').innerHTML=`<div class="card"><h2>試合動画を選ぶ</h2>
-   <p class="hint">ベースライン後方から撮った試合動画を選ぶと、自動でポイント・サーブ・展開などを数えます。動画はこの端末の中だけで解析し、外には送りません。30分の動画で3〜5分ほどかかります（初回は解析用のAIモデル約15MBを読み込みます）。</p>
+   <p class="hint">ベースライン後方から撮った試合動画を選ぶと、自動でポイント・サーブ・展開などを数えます。動画はこの端末の中だけで解析し、外には送りません。30分の動画でPCなら10分前後かかります（初回は解析用のAIモデル約22MBを読み込みます）。</p>
    <input type="file" id="af" accept="video/*">
+   <div id="courtBox" hidden style="margin-top:10px"><h2>コートの位置を教えてください（1回だけ）</h2>
+    <p class="hint" id="courtMsg"></p>
+    <div style="position:relative"><video id="cv" muted playsinline style="width:100%;display:block;border-radius:8px"></video><canvas id="cc" style="position:absolute;inset:0;width:100%;height:100%;cursor:crosshair"></canvas></div>
+    <div class="row"><button class="btn sub" id="cundo">1つ戻す</button><button class="btn sub" id="cskip">飛ばす（目安を使う）</button></div></div>
    <div class="row"><div><label>日付</label><input id="a-date" type="date" value="${today}"></div><div><label>相手（任意）</label><input id="a-op"></div></div>
    <label>大会・練習試合名（任意）</label><input id="a-ev">
    <button class="btn" id="ago" ${ok?'':'disabled'}>自動分析を始める</button>
    <div id="aprog" class="hint" style="margin-top:8px"></div>
    ${ok?'':'<p class="hint">解析の部品を読み込めませんでした。ネットにつないで開き直してください。</p>'}</div>`;
+  const STEPS=['手前のベースラインの左端','手前のベースラインの右端','奥のベースラインの右端','奥のベースラインの左端','ネットの上端（どこでも）'];
+  let pts=[],court=JSON.parse(localStorage.getItem('stn-court')||'null'),cvURL=null;
+  const drawC=()=>{const c=$('#cc'),v=$('#cv');c.width=v.clientWidth;c.height=v.clientHeight;const x=c.getContext('2d');x.clearRect(0,0,c.width,c.height);x.fillStyle='#ff0';x.strokeStyle='#ff0';x.lineWidth=2;
+    pts.forEach((p,i)=>{x.beginPath();x.arc(p[0]*c.width,p[1]*c.height,6,0,7);x.fill()});
+    if(pts.length>=4){x.beginPath();pts.slice(0,4).forEach((p,i)=>x[i?'lineTo':'moveTo'](p[0]*c.width,p[1]*c.height));x.closePath();x.stroke()}
+    if(pts.length>=5){x.beginPath();x.moveTo(0,pts[4][1]*c.height);x.lineTo(c.width,pts[4][1]*c.height);x.stroke()}
+    $('#courtMsg').innerHTML=pts.length<5?`動画の静止画の上で <b>${STEPS[pts.length]}</b> をタップしてください（${pts.length+1}/5）。展開と前衛・後衛の判定に使います。`:'✓ 設定しました。下の「自動分析を始める」を押してください。'};
+  const setCourt=()=>{court={nearL:pts[0],nearR:pts[1],farR:pts[2],farL:pts[3],netY:pts[4][1]};localStorage.setItem('stn-court',JSON.stringify(court))};
+  $('#af').onchange=()=>{const f=$('#af').files[0];if(!f)return;if(cvURL)URL.revokeObjectURL(cvURL);cvURL=URL.createObjectURL(f);const v=$('#cv');v.src=cvURL;$('#courtBox').hidden=false;
+    if(court){pts=[court.nearL,court.nearR,court.farR,court.farL,[0.5,court.netY]]}else pts=[];
+    v.onloadeddata=()=>{v.currentTime=Math.min(10,(v.duration||20)/2)};v.onseeked=drawC;drawC()};
+  $('#cc').onclick=e=>{if(pts.length>=5)return;const r=e.target.getBoundingClientRect();pts.push([(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height]);if(pts.length===5)setCourt();drawC()};
+  $('#cundo').onclick=()=>{pts.pop();court=null;drawC()};
+  $('#cskip').onclick=()=>{pts=[];court=null;localStorage.removeItem('stn-court');$('#courtBox').hidden=true};
   $('#ago').onclick=async()=>{
     const f=$('#af').files[0];if(!f)return alert('動画を選んでください');
+    if(!$('#courtBox').hidden&&pts.length>0&&pts.length<5)return alert('コートの位置をあと '+(5-pts.length)+' か所タップするか、「飛ばす」を押してください');
+    const useCourt=!$('#courtBox').hidden&&pts.length===5?court:null;
     const b=$('#ago');b.disabled=true;$('#af').disabled=true;
     const pr=x=>{$('#aprog').innerHTML=`解析中… ${Math.round(x*100)}%<div class="bar" style="margin-top:6px"><i style="width:${x*100}%;background:var(--g)"></i></div>画面を開いたままにしてください。`};pr(0);
     try{
       const A=window.STNAnalyzer;
-      const r=A.analyzeMatch?await A.analyzeMatch(f,{onProgress:pr}):await A.detectPoints(f,{onProgress:pr});
-      const m={id:Date.now().toString(36),kind:'auto',date:$('#a-date').value,event:$('#a-ev').value.trim(),opTeam:$('#a-op').value.trim(),video:{name:f.name},auto:normAuto(r)};
+      const r=A.analyzeMatch?await A.analyzeMatch(f,{onProgress:pr,court:useCourt||undefined,matchDetEvery:4}):await A.detectPoints(f,{onProgress:pr});
+      const m={id:Date.now().toString(36),kind:'auto',date:$('#a-date').value,event:$('#a-ev').value.trim(),opTeam:$('#a-op').value.trim(),video:{name:f.name},court:useCourt,auto:normAuto(r)};
       matches.push(m);save();setVideo(m,f);
       vid().addEventListener('loadedmetadata',()=>{if(!m.auto.duration){m.auto.duration=vid().duration;save();if(view.id===m.id)render()}},{once:true});
       go({name:'auto',id:m.id});
@@ -398,7 +418,7 @@ function vAuto(){
   RALLY.forEach(r=>F[r]=[r,p=>fv(p,'rally')===r]);
   const rows=P.map((p,i)=>({p,i})).filter(({p})=>F[autoFilter][1](p)).map(({p,i})=>{const fi=fv(p,'firstIn');
     return `<div class="scene" style="flex-wrap:wrap;gap:6px"><span data-seek="${vOn(m)?(p.start??''):''}" style="flex:1;min-width:150px">${i+1}. ▶${fmt(p.start)} ${p.server==='near'?'手前サーブ':p.server==='far'?'奥サーブ':''}${fv(p,'rally')?'・'+fv(p,'rally'):''}${fv(p,'rallyShots')!=null?'・'+fv(p,'rallyShots')+'球':''}${p.fix?' <small class="hint">（直した）</small>':''}</span>
-     <span class="cands"><button data-fx="${i}" data-v="1" class="${fi===true?'on':''}">1st○</button><button data-fx="${i}" data-v="0" class="${fi===false?'on':''}">1st×</button></span></div>`}).join('');
+     <span class="cands"><button data-fx="${i}" data-v="1" class="${fi===true?'on':''}">1st○</button><button data-fx="${i}" data-v="0" class="${fi===false?'on':''}">1st×</button><select data-fr="${i}" style="width:auto;padding:6px;font-size:13px"><option value="">展開?</option>${RALLY.map(r=>`<option ${fv(p,'rally')===r?'selected':''}>${r}</option>`).join('')}</select></span></div>`}).join('');
   const vc=!vOn(m)?`<div class="card"><p class="hint">動画「${esc(m.video?.name||'')}」を選ぶと、場面を見返せます（動画はアプリに保存されません）。</p><input type="file" id="vf" accept="video/*"></div>`:'';
   $('#app').innerHTML=`${vc}<div class="card"><h2>${esc(m.date)} ${esc(m.event)} ${m.opTeam?'vs '+esc(m.opTeam):''}</h2>
     <div class="kv">試合時間<b>${A.duration?fmt(A.duration):'-'}</b></div>
@@ -422,6 +442,7 @@ function vAuto(){
   $('#af2').onchange=()=>{autoFilter=$('#af2').value;render()};
   document.querySelectorAll('[data-seek]').forEach(el=>{if(el.dataset.seek!=='')el.onclick=()=>seek(+el.dataset.seek)});
   document.querySelectorAll('[data-fx]').forEach(b=>b.onclick=()=>{const p=P[+b.dataset.fx],v=b.dataset.v==='1';p.fix=p.fix||{};p.fix.firstIn=fv(p,'firstIn')===v?null:v;save();render()});
+  document.querySelectorAll('[data-fr]').forEach(el=>el.onchange=()=>{const p=P[+el.dataset.fr];p.fix=p.fix||{};if(el.value)p.fix.rally=el.value;else delete p.fix.rally;if(!Object.keys(p.fix).length)delete p.fix;save();render()});
   $('#adel').onclick=()=>{if(confirm('この分析を削除しますか？')){matches=matches.filter(x=>x.id!==m.id);save();go({name:'list'})}};
 }
 function toCSVAuto(ms){

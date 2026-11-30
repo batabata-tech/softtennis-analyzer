@@ -80,7 +80,17 @@
     poseBand: 0.05,           // サーブ位置（腰の高さ）の最頻値 ± これ以内だけ残す（＝手前のベースライン）
     poseStep: 0.25,           // 姿勢推定をかける間隔（秒）
     poseWindow: [-5, 13],     // v0.3 の各候補の前後この範囲に姿勢推定をかける
-    posePointMergeSec: 6,     // 姿勢のサーブのこれだけ前〜
+    posePointMergeSec: 6,
+    rallyMargin: 0.04,        // 中央線からコート幅のこれだけ離れていれば左右を決める
+    rallyFarBack: 0.03,       // 奥ベースラインよりこれだけ奥まで「奥のコート内」とみなす
+    rallyStaticFrac: 0.7,     // ポイント中この割合以上同じ場所にいる箱は審判・観客として除く
+    rallyMinFrames: 3,        // 両後衛の左右が分かったフレームがこれ未満なら展開は null
+    rallyMinConf: 0.7,        // 多数決の割合がこれ未満なら展開は null（精度を確かめられていないので控えめに）
+    matchDetEvery: 2,         // analyzeMatch: 人物検出を姿勢推定の何枚に 1 回かけるか（2 = 0.5 秒ごと。4 にすると速いが展開の判定が減る）
+    swingSpeed: 1.2,          // 0.25 秒で手首が胴の長さ × これ以上動いたらスイング
+    swingJoinSec: 0.6,        // これ以内のスイングは 1 回
+    dfWindowSec: 7,           // 2nd サーブの後この秒数、スイングも強い音も無ければダブルフォルト
+    roleGap: 0.25,            // 手前の 2 人の前後の差がコート半面の奥行きのこれ以上なら前衛／後衛を決める     // 姿勢のサーブのこれだけ前〜
     poseRallySec: 15           // 最後のサーブのこれだけ後までにある v0.3 の候補は同じポイントとみなす
   };
 
@@ -692,7 +702,28 @@
   var POSE_MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
   // 残す関節（MediaPipe の番号）: 鼻, 左右の肩, 左右の肘, 左右の手首, 左右の腰, 左右の足首
   var KP = { nose: 0, ls: 11, rs: 12, le: 13, re: 14, lw: 15, rw: 16, lh: 23, rh: 24, la: 27, ra: 28 };
-  var posePromise = null;
+  var posePromise = null, detPromise = null;
+  var DET_MODEL = 'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite';
+
+  /** 人物検出（MediaPipe ObjectDetector・EfficientDet-Lite0・COCO。Apache-2.0）。小さく写る奥の選手の位置を取るため */
+  function loadDetector(opts) {
+    opts = opts || {};
+    if (detPromise) return detPromise;
+    var cdn = opts.cdn || POSE_CDN, model = opts.detModel || DET_MODEL;
+    detPromise = import(cdn + '/vision_bundle.mjs').then(function (mp) {
+      return mp.FilesetResolver.forVisionTasks(cdn + '/wasm').then(function (fs) {
+        function make(delegate) {
+          return mp.ObjectDetector.createFromOptions(fs, {
+            baseOptions: { modelAssetPath: model, delegate: delegate }, runningMode: 'IMAGE',
+            scoreThreshold: 0.25, maxResults: 12, categoryAllowlist: ['person']
+          });
+        }
+        return make(opts.delegate || 'GPU').catch(function () { return make('CPU'); });
+      });
+    });
+    detPromise.catch(function () { detPromise = null; });
+    return detPromise;
+  }
 
   function loadPoseModel(opts) {
     opts = opts || {};
@@ -725,7 +756,10 @@
     var tiles = opts.tiles ? (typeof opts.tiles === 'string' ? JSON.parse(opts.tiles) : opts.tiles)
       : [[0, 0.25, 0.55, 1], [0.45, 0.25, 1, 1]];
     var maxSide = opts.maxSide || 640;
-    return loadPoseModel(opts).then(function (lm) {
+    var detTiles = opts.detTiles ? (typeof opts.detTiles === 'string' ? JSON.parse(opts.detTiles) : opts.detTiles) : null;
+    var withDet = opts.people ? loadDetector(opts) : Promise.resolve(null);
+    return Promise.all([loadPoseModel(opts), withDet]).then(function (mods) {
+      var lm = mods[0], det = mods[1];
       return new Promise(function (resolve, reject) {
         var v = document.createElement('video');
         v.muted = true; v.playsInline = true; v.preload = 'auto';
@@ -763,7 +797,28 @@
                 persons.push({ kp: kp, vis: vis });
               });
             });
-            frames.push({ t: times[k], persons: dedupePersons(persons) });
+            var fr = { t: times[k], persons: dedupePersons(persons) };
+            if (det && k % (opts.detEvery || 1) === 0) {
+              // 奥の選手用: 画面の帯を細かい枠に分け、拡大して人物の箱を取る（足元 = 箱の下端）
+              var people = [];
+              (detTiles || [[0, 0.2, 0.35, 0.6], [0.3, 0.2, 0.7, 0.6], [0.65, 0.2, 1, 0.6]]).forEach(function (tl) {
+                var sx = tl[0] * W, sy = tl[1] * H, sw = (tl[2] - tl[0]) * W, sh = (tl[3] - tl[1]) * H;
+                var sc = Math.min(opts.detMaxScale || 3, 640 / Math.max(sw, sh));
+                cv.width = Math.round(sw * sc); cv.height = Math.round(sh * sc);
+                g.drawImage(v, sx, sy, sw, sh, 0, 0, cv.width, cv.height);
+                (det.detect(cv).detections || []).forEach(function (d) {
+                  var b = d.boundingBox, sc2 = d.categories && d.categories[0] ? d.categories[0].score : 0;
+                  var x = tl[0] + (b.originX + b.width / 2) / cv.width * (tl[2] - tl[0]);
+                  var y = tl[1] + (b.originY + b.height) / cv.height * (tl[3] - tl[1]);
+                  var h = b.height / cv.height * (tl[3] - tl[1]);
+                  people.push({ x: Math.round(x * 1000) / 1000, y: Math.round(y * 1000) / 1000, h: Math.round(h * 1000) / 1000, s: Math.round(sc2 * 100) / 100 });
+                });
+              });
+              // 枠の重なりの重複を除く
+              people.sort(function (a, b) { return b.s - a.s; });
+              fr.people = people.filter(function (p, i) { return people.slice(0, i).every(function (q) { return Math.abs(q.x - p.x) > 0.02 || Math.abs(q.y - p.y) > 0.03; }); });
+            }
+            frames.push(fr);
             k++; onProgress(k / times.length); next();
           };
           next();
@@ -886,6 +941,198 @@
     return out;
   }
 
+  // ===================== 自動スタッツ（試作） =====================
+  // コートの形: 画面上の 4 隅（割合）とネットの高さ。{ nearL:[x,y], nearR, farL, farR, netY }
+  // 4 隅はアプリで 1 回タップしてもらう想定。無ければ COURT_GUESS（ベースライン後方・中央から撮った時の目安）を使う
+  var COURT_GUESS = { nearL: [0.07, 0.78], nearR: [0.91, 0.78], farL: [0.3, 0.48], farR: [0.65, 0.48], netY: 0.56 };
+  function lerp(a, b, u) { return a + (b - a) * u; }
+  function courtAt(court, y) {
+    // 縦位置 y での左右の端と中央線の x（手前ベースライン〜奥ベースラインを直線でつなぐ近似）
+    var yn = (court.nearL[1] + court.nearR[1]) / 2, yf = (court.farL[1] + court.farR[1]) / 2;
+    var u = clamp((yn - y) / (yn - yf), -0.2, 1.2);
+    var l = lerp(court.nearL[0], court.farL[0], u), r = lerp(court.nearR[0], court.farR[0], u);
+    return { l: l, r: r, c: (l + r) / 2, w: r - l };
+  }
+  var RALLY = { RL: 'クロス展開', LR: '逆クロス展開', RR: '右ストレート展開', LL: '左ストレート展開' };
+
+  /**
+   * 1 ポイントの間の両後衛の左右 → 展開（純粋関数）。
+   * frames: analyzePoses の結果（persons = 姿勢、people = 人物の箱 {x, y(足元), h}）。t0〜t1 の間だけ見る。
+   * - 手前の後衛: 姿勢の人のうち、足首がネットより手前で一番下（カメラに近い）人。左右は中央線との差（コート幅 × rallyMargin 以上）
+   * - 奥の後衛: 人物の箱のうち、奥のコート内（ネットと奥ベースラインの間、左右の線の内側）で一番奥の人。
+   *   ポイントの間ほとんど動かない箱（審判・ボールパーソン・観客）は除く
+   * - 両方の左右が分かったフレームの多数決。定義（カメラは手前ベースライン後方。左右は画面の左右）:
+   *   クロス展開 = 手前の後衛が右・奥の後衛が左（右利きのフォア側どうしの対角）、逆クロス展開 = 手前が左・奥が右、
+   *   右ストレート展開 = 両方右、左ストレート展開 = 両方左
+   * 戻り値: { rally, conf, nearSide, farSide, frames } （分からなければ rally: null）
+   */
+  function rallyFromTracks(frames, t0, t1, court, p) {
+    p = merge(DEFAULTS, p); court = court || COURT_GUESS;
+    var fs = (frames || []).filter(function (f) { return f.t >= t0 && f.t <= t1; });
+    var yf = (court.farL[1] + court.farR[1]) / 2;
+    // 動かない箱を除くため、時間帯全体での出現位置を数える
+    var allFar = [];
+    fs.forEach(function (f) { (f.people || []).forEach(function (q) { allFar.push(q); }); });
+    function isStatic(q) {
+      var n = allFar.filter(function (o) { return Math.abs(o.x - q.x) < 0.012 && Math.abs(o.y - q.y) < 0.012; }).length;
+      return fs.length >= 4 && n >= fs.length * p.rallyStaticFrac;
+    }
+    var votes = { RL: 0, LR: 0, RR: 0, LL: 0 }, used = 0, ns = { L: 0, R: 0 }, fsd = { L: 0, R: 0 };
+    fs.forEach(function (f) {
+      var near = null;
+      (f.persons || []).forEach(function (ps) {
+        var k = ps.kp, ay = Math.max(k.la[1], k.ra[1]), x = (k.lh[0] + k.rh[0]) / 2, ca = courtAt(court, ay);
+        if (ay < court.netY + 0.02 || x < ca.l - 0.1 * ca.w || x > ca.r + 0.1 * ca.w) return;
+        if (!near || ay > near.y) near = { x: x, y: ay };
+      });
+      var far = null;
+      (f.people || []).forEach(function (q) {
+        if (q.y < yf - p.rallyFarBack || q.y > court.netY - 0.005) return;
+        var ca = courtAt(court, q.y);
+        if (q.x < ca.l - 0.05 * ca.w || q.x > ca.r + 0.05 * ca.w) return;
+        if (isStatic(q)) return;
+        if (!far || q.y < far.y) far = q;
+      });
+      var side = function (pt) {
+        if (!pt) return null;
+        var ca = courtAt(court, pt.y), d = (pt.x - ca.c) / ca.w;
+        return d > p.rallyMargin ? 'R' : d < -p.rallyMargin ? 'L' : null;
+      };
+      var a = side(near), b = side(far);
+      if (a) ns[a]++;
+      if (b) fsd[b]++;
+      if (a && b) { votes[a + b]++; used++; }
+    });
+    if (used < p.rallyMinFrames) return { rally: null, conf: 0, frames: used, nearSide: null, farSide: null };
+    var best = Object.keys(votes).sort(function (x, y) { return votes[y] - votes[x]; })[0];
+    return {
+      rally: RALLY[best], conf: Math.round(votes[best] / used * 100) / 100, frames: used,
+      nearSide: ns.R >= ns.L ? 'R' : 'L', farSide: fsd.R >= fsd.L ? 'R' : 'L'
+    };
+  }
+
+  /**
+   * 手前の選手のスイング（純粋関数）: 0.25 秒ごとの姿勢で、手首が胴の長さ × swingSpeed 以上動いた瞬間（の山）を 1 回と数える。
+   * 戻り値: [{t, x}]（x = その人の腰の横位置）
+   */
+  function swingsFromPoses(frames, t0, t1, p) {
+    p = merge(DEFAULTS, p);
+    var fs = (frames || []).filter(function (f) { return f.t >= t0 && f.t <= t1; });
+    var ev = [];
+    for (var i = 1; i < fs.length; i++) {
+      if (fs[i].t - fs[i - 1].t > 0.6) continue;
+      fs[i].persons.forEach(function (ps) {
+        var k = ps.kp, hx = (k.lh[0] + k.rh[0]) / 2, torso = Math.abs((k.ls[1] + k.rs[1]) / 2 - (k.lh[1] + k.rh[1]) / 2);
+        if (!(torso > 0.005) || Math.max(k.la[1], k.ra[1]) < (p.court || COURT_GUESS).netY) return;
+        var prev = null;
+        fs[i - 1].persons.forEach(function (q) { var qx = (q.kp.lh[0] + q.kp.rh[0]) / 2; if (Math.abs(qx - hx) < 0.06 && (!prev || Math.abs(qx - hx) < prev.d)) prev = { q: q, d: Math.abs(qx - hx) }; });
+        if (!prev) return;
+        var sp = 0;
+        ['lw', 'rw'].forEach(function (w) {
+          if (k[w][2] < p.poseMinVis || prev.q.kp[w][2] < p.poseMinVis) return;
+          sp = Math.max(sp, Math.hypot(k[w][0] - prev.q.kp[w][0] - (hx - (prev.q.kp.lh[0] + prev.q.kp.rh[0]) / 2), (k[w][1] - prev.q.kp[w][1])) / torso);
+        });
+        if (sp >= p.swingSpeed) ev.push({ t: fs[i].t, x: hx, s: sp });
+      });
+    }
+    var out = [];
+    ev.forEach(function (e) {
+      var l = out[out.length - 1];
+      if (l && e.t - l.t <= p.swingJoinSec && Math.abs(e.x - l.x) < 0.08) { if (e.s > l.s) { l.s = e.s; } } else out.push({ t: e.t, x: Math.round(e.x * 1000) / 1000, s: e.s });
+    });
+    return out.map(function (e) { return { t: e.t, x: e.x }; });
+  }
+
+  /**
+   * 手前・奥の 2 人ずつの位置 → 前衛／後衛（純粋関数）。ネットに近い（手前は足元が上、奥は足元が下）方が前衛。
+   * 2 人の差がコートの奥行きの roleGap 未満なら両方 null（平行陣・判別できない）。
+   */
+  function rolesFromFrames(frames, t0, t1, court, p) {
+    p = merge(DEFAULTS, p); court = court || COURT_GUESS;
+    var yn = (court.nearL[1] + court.nearR[1]) / 2, depth = yn - court.netY;
+    var near = [];
+    (frames || []).forEach(function (f) {
+      if (f.t < t0 || f.t > t1) return;
+      f.persons.forEach(function (ps) {
+        var k = ps.kp, ay = Math.max(k.la[1], k.ra[1]);
+        if (ay > court.netY + 0.01) near.push({ x: (k.lh[0] + k.rh[0]) / 2, y: ay });
+      });
+    });
+    if (near.length < 4) return null;
+    // 横位置で 2 人に分ける（中央線の左右）
+    var c = courtAt(court, yn).c;
+    var L = near.filter(function (q) { return q.x < c; }), R = near.filter(function (q) { return q.x >= c; });
+    var res = [];
+    [['L', L], ['R', R]].forEach(function (g) {
+      if (g[1].length < 2) return;
+      res.push({ side: g[0], y: median(g[1].map(function (q) { return q.y; })), n: g[1].length });
+    });
+    if (res.length === 2) {
+      var front = res[0].y < res[1].y ? res[0] : res[1], back = front === res[0] ? res[1] : res[0];
+      var gap = (back.y - front.y) / depth;
+      front.role = gap >= p.roleGap ? '前衛' : null; back.role = gap >= p.roleGap ? '後衛' : null;
+    } else if (res.length === 1) {
+      res[0].role = (yn - res[0].y) / depth > 0.6 ? '前衛' : '後衛';
+    }
+    return res.map(function (r) { return { side: r.side, role: r.role }; });
+  }
+
+  /**
+   * 1 試合ぶんのデータ（純粋関数）→ analyzeMatch の結果。
+   * data = { duration, candList（音声の衝撃音候補）, frames（姿勢＋人物）, court }
+   */
+  function matchFromData(data, p) {
+    p = merge(DEFAULTS, p);
+    var court = data.court || COURT_GUESS, frames = data.frames || [];
+    var pc = merge(p, { court: court });
+    var base = fusePoints([], data.candList || [], p);
+    var serves = servesFromPoses(frames, p);
+    var pts = mergePosePoints(base, pointsFromPoses(serves, p), p);
+    var strong = (data.candList || []).slice();
+    var cut = strong.length ? quantile(strong.map(function (h) { return h.db; }), p.fuseHitPercentile) : Infinity;
+    strong = strong.filter(function (h) { return h.db >= cut; });
+    var swingTotals = {};
+    var out = pts.map(function (q) {
+      var isNear = q.by === 'pose';
+      var lastServe = q.serves ? q.serves[q.serves.length - 1] : q.serveAt;
+      var t1 = q.end;
+      var sw = swingsFromPoses(frames, lastServe + 0.75, t1, pc);
+      var hits = strong.filter(function (h) { return h.t > lastServe + 0.75 && h.t < t1; });
+      // ラリーの打球数: サーブ 1 ＋ 手前のスイング × 2（奥の打球は聞こえない・見えないので、手前と交互に打つと仮定）
+      var rallyShots = isNear || sw.length ? 1 + Math.max(sw.length * 2 - (isNear ? 1 : 0), 0) : null;
+      // ダブルフォルト: 1st フォルトの後、2nd サーブから dfWindow 秒の間に手前のスイングも強い音も無い
+      var df = null;
+      if (isNear && q.serveIn === false) {
+        var w1 = lastServe + p.dfWindowSec;
+        var swDf = sw.filter(function (e) { return e.t <= w1; }).length, hDf = hits.filter(function (h) { return h.t <= w1; }).length;
+        df = swDf === 0 && hDf === 0;
+      } else if (isNear && q.serveIn === true) df = false;
+      var rr = rallyFromTracks(frames, lastServe + 1.5, Math.max(lastServe + 2, t1 - 1.5), court, p);
+      var roles = rolesFromFrames(frames, q.start, t1, court, p);
+      (roles || []).forEach(function (r) { swingTotals[r.side] = swingTotals[r.side] || { swings: 0, roles: {} }; if (r.role) swingTotals[r.side].roles[r.role] = (swingTotals[r.side].roles[r.role] || 0) + 1; });
+      sw.forEach(function (e) {
+        var side = e.x < courtAt(court, (court.nearL[1] + court.nearR[1]) / 2).c ? 'L' : 'R';
+        swingTotals[side] = swingTotals[side] || { swings: 0, roles: {} }; swingTotals[side].swings++;
+      });
+      return {
+        start: q.start, end: q.end, serveAt: q.serveAt,
+        server: isNear ? 'near' : (q.by === 'audio' || q.by === 'v0.3' ? 'far' : null),
+        firstIn: isNear ? q.serveIn : null,
+        df: df,
+        rallyShots: df ? 0 : rallyShots,
+        rally: df || rr.conf < p.rallyMinConf ? null : rr.rally,
+        conf: Math.round((isNear ? 0.75 : 0.4) * 100) / 100,
+        detail: { by: q.by, serves: q.serves || [q.serveAt], swings: sw.length, rallyConf: rr.conf, roles: roles }
+      };
+    });
+    var near = Object.keys(swingTotals).sort().map(function (side, i) {
+      var r = swingTotals[side].roles, role = null;
+      if ((r['前衛'] || 0) + (r['後衛'] || 0) > 0) role = (r['前衛'] || 0) > (r['後衛'] || 0) ? '前衛' : '後衛';
+      return { id: 'N' + (i + 1), side: side, role: role, swings: swingTotals[side].swings };
+    });
+    return { duration: data.duration || null, points: out, players: { near: near, far: [] } };
+  }
+
   /** 枠の重なりで同じ人が 2 回出たら、見えている度合いの高い方を残す */
   function dedupePersons(ps) {
     ps.sort(function (a, b) { return b.vis - a.vis; });
@@ -897,6 +1144,39 @@
     return out.map(function (p) { return { kp: p.kp }; });
   }
   function hipCenter(kp) { return [(kp.lh[0] + kp.rh[0]) / 2, (kp.lh[1] + kp.rh[1]) / 2]; }
+
+  /**
+   * 動画 → 自動スタッツ（アプリの「自動スタッツ」画面用）。
+   * opts: { onProgress(0..1), court: {nearL,nearR,farL,farR,netY}（画面の割合。無ければ目安）, ...DEFAULTS }
+   * 戻り値: { duration, meta:{version, poseError?, ...}, points:[{start,end,serveAt,server,firstIn,df,rallyShots,rally,conf}], players:{near,far} }
+   * 分からない項目は null。姿勢推定（CDN）が使えない時は v0.3 の区切りだけ返し、ほかは null。
+   */
+  function analyzeMatch(file, opts) {
+    opts = opts || {};
+    var onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : function () {};
+    var p = merge(DEFAULTS, opts), t0 = now();
+    return detectPoints(file, Object.assign({}, opts, { useVideo: false, onProgress: function (x) { onProgress(0.1 * x); } })).then(function (ap) {
+      var meta = { version: '0.5.0-match', audioMs: Math.round(now() - t0), duration: ap.meta.duration || null };
+      return analyzePoses(file, [[0, Infinity]], { step: p.poseStep, people: true, detEvery: p.matchDetEvery, onProgress: function (x) { onProgress(0.1 + 0.9 * x); } })
+        .then(function (res) {
+          var r = matchFromData({ duration: meta.duration, candList: ap.meta.candList, frames: res.frames, court: opts.court }, p);
+          meta.poseFrames = res.frames.length; meta.model = res.model + ' + EfficientDet-Lite0';
+          meta.totalMs = Math.round(now() - t0); meta.courtGiven = !!opts.court;
+          r.meta = meta; onProgress(1); return r;
+        })
+        .catch(function (e) {
+          meta.poseError = String(e && e.message || e);
+          // v0.3（動き量＋音声）で区切りだけ出す
+          return detectPoints(file, Object.assign({}, opts, { usePose: false, onProgress: function (x) { onProgress(0.1 + 0.9 * x); } })).then(function (pts) {
+            meta.totalMs = Math.round(now() - t0);
+            return {
+              duration: meta.duration, meta: meta, players: { near: [], far: [] },
+              points: pts.map(function (q) { return { start: q.start, end: q.end, serveAt: q.serveAt, server: null, firstIn: null, df: null, rallyShots: null, rally: null, conf: Math.min(q.conf, 0.4) }; })
+            };
+          });
+        });
+    });
+  }
 
   /** 不等間隔の [{t, motion}] を step 間隔に並べ直す（各区間の平均。空いた所は直前の値） */
   function resample(raw, step, dur) {
@@ -921,8 +1201,15 @@
     pointsFromMotion: pointsFromMotion,
     fusePoints: fusePoints,
     loadPoseModel: loadPoseModel,
+    loadDetector: loadDetector,
     analyzePoses: analyzePoses,
     servesFromPoses: servesFromPoses,
+    rallyFromTracks: rallyFromTracks,
+    swingsFromPoses: swingsFromPoses,
+    rolesFromFrames: rolesFromFrames,
+    matchFromData: matchFromData,
+    analyzeMatch: analyzeMatch,
+    COURT_GUESS: COURT_GUESS,
     pointsFromPoses: pointsFromPoses,
     mergePosePoints: mergePosePoints,
     core: {
