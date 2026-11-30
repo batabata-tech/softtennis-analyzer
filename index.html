@@ -123,26 +123,27 @@ function header(title,back,btn){
   $('#title').textContent=title;$('#back').hidden=!back;$('#back').onclick=back||null;
   $('#hbtn').hidden=!btn;if(btn){$('#hbtn').textContent=btn[0];$('#hbtn').onclick=btn[1]}
 }
-function render(){({list:vList,new:vNew,rec:vRec,ana:vAna})[view.name]()}
+function render(){({list:vList,new:vNew,rec:vRec,ana:vAna,autoNew:vAutoNew,auto:vAuto})[view.name]()}
 
 function vList(){
   showVideo(null);
   header('ソフトテニス試合分析',null,['書き出し',exportAll]);
   const items=matches.slice().reverse().map(m=>{
+    if(m.kind==='auto')return `<div class="list-item" data-id="${m.id}"><div class="t"><b>${esc(m.opTeam?'vs '+m.opTeam:(m.event||m.video?.name||'自動分析'))}</b><br><small>${esc(m.date)} ${esc(m.event)}・${m.auto.points.length}ポイント</small></div><span class="badge win">自動</span></div>`;
     const st=calc(m);
     const b=st.done?`<span class="badge ${st.done==='m'?'win':'lose'}">${st.done==='m'?'勝':'負'} ${st.g.m}-${st.g.o}</span>`:`<span class="badge live">記録中 ${st.g.m}-${st.g.o}</span>`;
     return `<div class="list-item" data-id="${m.id}"><div class="t"><b>vs ${esc(m.opTeam||'相手')}</b><br><small>${esc(m.date)} ${esc(m.event)}・${esc(pname(m,'m',0))}/${esc(pname(m,'m',1))}</small></div>${b}</div>`;
   }).join('');
-  $('#app').innerHTML=`<button class="btn" id="nb">＋ 新しい試合を記録</button>
+  $('#app').innerHTML=`<button class="btn" id="ab">🎥 動画から自動分析</button><button class="btn sub" id="nb">手入力で記録する</button>
   <div class="card" style="margin-top:12px"><h2>試合一覧</h2>${items||'<p class="hint">まだ試合がありません。</p>'}</div>
-  ${matches.length?`<div class="card"><h2>通算</h2>${totalSummary()}</div>`:''}`;
-  $('#nb').onclick=()=>go({name:'new'});
+  ${matches.some(m=>m.kind!=='auto')?`<div class="card"><h2>通算（手入力の試合）</h2>${totalSummary()}</div>`:''}`;
+  $('#nb').onclick=()=>go({name:'new'});$('#ab').onclick=()=>go({name:'autoNew'});
   document.querySelectorAll('.list-item').forEach(el=>el.onclick=()=>{
-    const m=matches.find(x=>x.id===el.dataset.id);go({name:calc(m).done?'ana':'rec',id:m.id})});
+    const m=matches.find(x=>x.id===el.dataset.id);go({name:m.kind==='auto'?'auto':calc(m).done?'ana':'rec',id:m.id})});
 }
 function totalSummary(){
   let w=0,l=0,pw=0,pa=0;
-  matches.forEach(m=>{const st=calc(m);if(st.done==='m')w++;else if(st.done==='o')l++;m.points.forEach(p=>{pa++;if(winner(p)==='m')pw++})});
+  matches.filter(m=>m.kind!=='auto').forEach(m=>{const st=calc(m);if(st.done==='m')w++;else if(st.done==='o')l++;m.points.forEach(p=>{pa++;if(winner(p)==='m')pw++})});
   return `<div class="kv">勝敗<b>${w}勝 ${l}敗</b></div><div class="kv">ポイント取得率<b>${pa?Math.round(pw/pa*100):0}%</b></div>`;
 }
 
@@ -346,6 +347,89 @@ function rallyTab(m,P,pct,wonOf){
     <div style="margin-top:8px">${sc.map(({p,i})=>`<div class="scene" data-seek="${vOn(m)&&p.vs!=null?p.vs:''}"><span>${i+1}. G${p._g+1} ${esc(pname(m,p.side,p.pl))} ${p.df?'ダブルフォルト':p.shot+(p.res==='win'?'で決め':'ミス')}${p.rally?'・'+p.rally:''}</span><span class="hint">${p.vs!=null?'▶'+fmt(p.vs):''}</span></div>`).join('')||'<p class="hint">該当なし</p>'}</div></div>`;
 }
 
+// ===== 自動分析 =====
+const NA='<span class="hint">自動では未対応</span>';
+function normAuto(r){
+  if(Array.isArray(r))return {duration:null,meta:r.meta||{},players:null,points:r.map(c=>({start:c.start,end:c.end,serveAt:c.serveAt??null,server:c.server??(c.serveIn!=null?'near':null),firstIn:c.serveIn??null,df:c.df??null,rallyShots:c.rallyShots??null,rally:c.rally??null,conf:c.conf??null}))};
+  return {duration:r.duration??null,meta:r.meta||{},players:r.players||null,points:(r.points||[]).map(p=>({...p,firstIn:p.firstIn??p.serveIn??null}))};
+}
+const fv=(p,k)=>p.fix&&k in p.fix?p.fix[k]:p[k];
+function vAutoNew(){
+  showVideo(null);
+  header('動画から自動分析',()=>go({name:'list'}));
+  const today=new Date().toISOString().slice(0,10);
+  const ok=!!window.STNAnalyzer;
+  $('#app').innerHTML=`<div class="card"><h2>試合動画を選ぶ</h2>
+   <p class="hint">ベースライン後方から撮った試合動画を選ぶと、自動でポイント・サーブ・展開などを数えます。動画はこの端末の中だけで解析し、外には送りません。30分の動画で3〜5分ほどかかります（初回は解析用のAIモデル約15MBを読み込みます）。</p>
+   <input type="file" id="af" accept="video/*">
+   <div class="row"><div><label>日付</label><input id="a-date" type="date" value="${today}"></div><div><label>相手（任意）</label><input id="a-op"></div></div>
+   <label>大会・練習試合名（任意）</label><input id="a-ev">
+   <button class="btn" id="ago" ${ok?'':'disabled'}>自動分析を始める</button>
+   <div id="aprog" class="hint" style="margin-top:8px"></div>
+   ${ok?'':'<p class="hint">解析の部品を読み込めませんでした。ネットにつないで開き直してください。</p>'}</div>`;
+  $('#ago').onclick=async()=>{
+    const f=$('#af').files[0];if(!f)return alert('動画を選んでください');
+    const b=$('#ago');b.disabled=true;$('#af').disabled=true;
+    const pr=x=>{$('#aprog').innerHTML=`解析中… ${Math.round(x*100)}%<div class="bar" style="margin-top:6px"><i style="width:${x*100}%;background:var(--g)"></i></div>画面を開いたままにしてください。`};pr(0);
+    try{
+      const A=window.STNAnalyzer;
+      const r=A.analyzeMatch?await A.analyzeMatch(f,{onProgress:pr}):await A.detectPoints(f,{onProgress:pr});
+      const m={id:Date.now().toString(36),kind:'auto',date:$('#a-date').value,event:$('#a-ev').value.trim(),opTeam:$('#a-op').value.trim(),video:{name:f.name},auto:normAuto(r)};
+      matches.push(m);save();setVideo(m,f);
+      vid().addEventListener('loadedmetadata',()=>{if(!m.auto.duration){m.auto.duration=vid().duration;save();if(view.id===m.id)render()}},{once:true});
+      go({name:'auto',id:m.id});
+    }catch(e){alert('自動分析に失敗しました: '+e.message);b.disabled=false;$('#af').disabled=false;$('#aprog').textContent=''}
+  };
+}
+let autoFilter='all';
+function vAuto(){
+  const m=matches.find(x=>x.id===view.id),A=m.auto,P=A.points;
+  showVideo(m);
+  header('自動スタッツ',()=>go({name:'list'}),['書き出し',()=>download(`softtennis_auto_${m.date}.csv`,toCSVAuto([m]))]);
+  const pct=(a,b)=>b?Math.round(a/b*100)+'%':'-';
+  const sv=P.filter(p=>fv(p,'firstIn')!=null),fin=sv.filter(p=>fv(p,'firstIn')===true);
+  const hasDf=P.some(p=>fv(p,'df')!=null),dfn=P.filter(p=>fv(p,'df')===true).length;
+  const rs=P.map(p=>fv(p,'rallyShots')).filter(x=>x!=null);
+  const hasR=P.some(p=>fv(p,'rally'));
+  const bar1=(n,t,c)=>`<div class="bar"><i style="width:${t?n/t*100:0}%;background:${c||'var(--me)'}"></i></div>`;
+  const rallyRows=RALLY.map(r=>{const n=P.filter(p=>fv(p,'rally')===r).length;return `<div class="kv">${r}<b>${n}本（${pct(n,P.length)}）</b></div>${bar1(n,P.length)}`}).join('');
+  const sh=rs.filter(x=>x<=3).length,md=rs.filter(x=>x>3&&x<=8).length,lg=rs.filter(x=>x>8).length;
+  const F={all:['すべて',()=>true],fault:['1stフォルト',p=>fv(p,'firstIn')===false],long:['長いラリー（9球〜）',p=>(fv(p,'rallyShots')??0)>8]};
+  RALLY.forEach(r=>F[r]=[r,p=>fv(p,'rally')===r]);
+  const rows=P.map((p,i)=>({p,i})).filter(({p})=>F[autoFilter][1](p)).map(({p,i})=>{const fi=fv(p,'firstIn');
+    return `<div class="scene" style="flex-wrap:wrap;gap:6px"><span data-seek="${vOn(m)?(p.start??''):''}" style="flex:1;min-width:150px">${i+1}. ▶${fmt(p.start)} ${p.server==='near'?'手前サーブ':p.server==='far'?'奥サーブ':''}${fv(p,'rally')?'・'+fv(p,'rally'):''}${fv(p,'rallyShots')!=null?'・'+fv(p,'rallyShots')+'球':''}${p.fix?' <small class="hint">（直した）</small>':''}</span>
+     <span class="cands"><button data-fx="${i}" data-v="1" class="${fi===true?'on':''}">1st○</button><button data-fx="${i}" data-v="0" class="${fi===false?'on':''}">1st×</button></span></div>`}).join('');
+  const vc=!vOn(m)?`<div class="card"><p class="hint">動画「${esc(m.video?.name||'')}」を選ぶと、場面を見返せます（動画はアプリに保存されません）。</p><input type="file" id="vf" accept="video/*"></div>`:'';
+  $('#app').innerHTML=`${vc}<div class="card"><h2>${esc(m.date)} ${esc(m.event)} ${m.opTeam?'vs '+esc(m.opTeam):''}</h2>
+    <div class="kv">試合時間<b>${A.duration?fmt(A.duration):'-'}</b></div>
+    <div class="kv">ポイント数（推定）<b>${P.length}</b></div>
+    <p class="hint">${A.meta?.poseError?'姿勢推定のAIが使えなかったため簡易方式で解析しました（精度低め）。':'姿勢推定のAIで解析しました。'}数字は自動の推定です。下の一覧で直せます。</p></div>
+   <div class="card"><h2>サーブ（手前のペア）</h2>
+    <div class="kv">サーブ数<b>${sv.length}</b></div>
+    <div class="kv">1stサーブ確率<b>${pct(fin.length,sv.length)}</b></div>${bar1(fin.length,sv.length)}
+    <div class="kv">1stフォルト<b>${sv.length-fin.length}</b></div>
+    <div class="kv">ダブルフォルト<b>${hasDf?dfn:NA}</b></div>
+    <p class="hint">奥のペアのサーブは映像が小さく、まだ判定できません。</p></div>
+   <div class="card"><h2>ラリー</h2>${rs.length?`<div class="kv">平均打球数<b>${(rs.reduce((a,b)=>a+b,0)/rs.length).toFixed(1)}球</b></div>
+    <div class="kv">短い（〜3球）<b>${sh}</b></div>${bar1(sh,rs.length)}<div class="kv">中（4〜8球）<b>${md}</b></div>${bar1(md,rs.length)}<div class="kv">長い（9球〜）<b>${lg}</b></div>${bar1(lg,rs.length)}`:`<div class="kv">打球数<b>${NA}</b></div><p class="hint">開発中です。</p>`}</div>
+   <div class="card"><h2>展開</h2>${hasR?rallyRows:`<div class="kv">展開の種類<b>${NA}</b></div><p class="hint">選手の立ち位置から判定する機能を開発中です。</p>`}</div>
+   <div class="card"><h2>ポイントの勝敗・ミス</h2><div class="kv">得点・失点<b>${NA}</b></div><div class="kv">ミスの数<b>${NA}</b></div><p class="hint">ボールを追うAIを開発中です。</p></div>
+   <div class="card"><h2>場面を見返す・直す</h2>
+    <select id="af2">${Object.entries(F).map(([k,[n]])=>`<option value="${k}" ${k===autoFilter?'selected':''}>${n}</option>`).join('')}</select>
+    <div style="margin-top:8px">${rows||'<p class="hint">該当なし</p>'}</div>
+    <button class="btn sub" id="adel" style="color:#c62828">この分析を削除</button></div>`;
+  const f=$('#vf');if(f)f.onchange=()=>{if(f.files[0]){setVideo(m,f.files[0]);render()}};
+  $('#af2').onchange=()=>{autoFilter=$('#af2').value;render()};
+  document.querySelectorAll('[data-seek]').forEach(el=>{if(el.dataset.seek!=='')el.onclick=()=>seek(+el.dataset.seek)});
+  document.querySelectorAll('[data-fx]').forEach(b=>b.onclick=()=>{const p=P[+b.dataset.fx],v=b.dataset.v==='1';p.fix=p.fix||{};p.fix.firstIn=fv(p,'firstIn')===v?null:v;save();render()});
+  $('#adel').onclick=()=>{if(confirm('この分析を削除しますか？')){matches=matches.filter(x=>x.id!==m.id);save();go({name:'list'})}};
+}
+function toCSVAuto(ms){
+  const rows=[['日付','大会','相手','ポイント番号','開始(秒)','終了(秒)','サーブ側','1st','ダブルフォルト','打球数','展開','直した']];
+  ms.forEach(m=>m.auto.points.forEach((p,i)=>{const fi=fv(p,'firstIn'),df=fv(p,'df');rows.push([m.date,m.event,m.opTeam,i+1,p.start?.toFixed(1),p.end?.toFixed(1),p.server==='near'?'手前':p.server==='far'?'奥':'',fi==null?'':fi?'入':'フォルト',df==null?'':df?'DF':'',fv(p,'rallyShots')??'',fv(p,'rally')||'',p.fix?'はい':''])}));
+  return '﻿'+rows.map(r=>r.map(v=>`"${String(v??'').replace(/"/g,'""')}"`).join(',')).join('\n');
+}
+
 // ===== 書き出し =====
 function toCSV(ms){
   const rows=[['日付','大会','相手','ゲーム','ポイント番号','サーブ側','サーブ','打った側','選手','ポジション','結果','ショット','得点側','展開','動画開始(秒)','動画終了(秒)']];
@@ -353,7 +437,7 @@ function toCSV(ms){
   return '﻿'+rows.map(r=>r.map(v=>`"${String(v??'').replace(/"/g,'""')}"`).join(',')).join('\n');
 }
 function download(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'text/csv'}));a.download=name;a.click()}
-function exportAll(){if(!matches.length)return alert('試合がありません');download('softtennis_all.csv',toCSV(matches))}
+function exportAll(){const man=matches.filter(m=>m.kind!=='auto'),au=matches.filter(m=>m.kind==='auto');if(!matches.length)return alert('試合がありません');if(man.length)download('softtennis_manual.csv',toCSV(man));if(au.length)download('softtennis_auto.csv',toCSVAuto(au))}
 
 if('serviceWorker' in navigator&&location.protocol.startsWith('http'))navigator.serviceWorker.register('sw.js');
 render();
