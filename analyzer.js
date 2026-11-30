@@ -77,6 +77,8 @@
     poseFaultWin: [3, 12],    // 同じ人のサーブ姿勢がこの間にもう一度 → 1st フォルト
     poseFaultSameX: 0.1,
     poseMinFrames: 1,         // 「腕が上」がこれ以上のフレームで続いたものだけサーブ候補（ラリー中の一瞬の振りを除く）
+    poseTossMin: -0.1,        // トスの手の高さ（肩から胴の長さ単位）がこれ未満の腕上げはサーブとみなさない（レシーブの振り抜き）
+    poseBandMinFrac: 0.4,     // サーブ位置の帯: 一番多い帯のこの割合以上ある帯のうち、一番下を選ぶ
     poseBand: 0.05,           // サーブ位置（腰の高さ）の最頻値 ± これ以内だけ残す（＝手前のベースライン）
     poseStep: 0.25,           // 姿勢推定をかける間隔（秒）
     poseWindow: [-5, 13],     // v0.3 の各候補の前後この範囲に姿勢推定をかける
@@ -86,9 +88,13 @@
     rallyStaticFrac: 0.7,     // ポイント中この割合以上同じ場所にいる箱は審判・観客として除く
     rallyMinFrames: 3,        // 両後衛の左右が分かったフレームがこれ未満なら展開は null
     rallyMinConf: 0.7,        // 多数決の割合がこれ未満なら展開は null（精度を確かめられていないので控えめに）
+    serverMinRun: 3,          // サーブ側の並びで、これ未満の短い途切れは前後に合わせる
+    matchGames: 9,            // 試合のゲーム数（9 = 5 ゲーム先取。ファイナルゲームの判定に使う）
+    rally: false,             // 展開（クロス等）を計算するか。true で人物検出も動かす（遅い）
     matchDetEvery: 2,         // analyzeMatch: 人物検出を姿勢推定の何枚に 1 回かけるか（2 = 0.5 秒ごと。4 にすると速いが展開の判定が減る）
     swingSpeed: 1.2,          // 0.25 秒で手首が胴の長さ × これ以上動いたらスイング
     swingJoinSec: 0.6,        // これ以内のスイングは 1 回
+    dfMaxMove: 0.2,           // ダブルフォルトは、2nd サーブの後に手前の選手がほとんど走らない時だけ（0.25 秒の横移動が胴の長さ × これ未満）
     dfWindowSec: 7,           // 2nd サーブの後この秒数、スイングも強い音も無ければダブルフォルト
     roleGap: 0.25,            // 手前の 2 人の前後の差がコート半面の奥行きのこれ以上なら前衛／後衛を決める     // 姿勢のサーブのこれだけ前〜
     poseRallySec: 15           // 最後のサーブのこれだけ後までにある v0.3 の候補は同じポイントとみなす
@@ -865,6 +871,24 @@
       e.move = Math.round(move * 100) / 100;
       e.still = move <= p.poseStillMove;
     });
+    // トス: サーブでは打つ腕と反対の手（トスの手）も肩より上に上がる。レシーブの振り抜きでは片腕だけ
+    var byT = {};
+    (frames || []).forEach(function (f) { byT[Math.round(f.t * 100)] = f; });
+    ev.forEach(function (e) {
+      var best = -9;
+      for (var dt = -1; dt <= 1.0001; dt += 0.25) {
+        var f = byT[Math.round((e.t + dt) * 100)];
+        if (!f) continue;
+        (f.persons || []).forEach(function (ps) {
+          var k = ps.kp, x = (k.lh[0] + k.rh[0]) / 2;
+          if (Math.abs(x - e.x) > p.poseSameX * 1.3) return;
+          var torso = Math.abs((k.ls[1] + k.rs[1]) / 2 - (k.lh[1] + k.rh[1]) / 2), sh = (k.ls[1] + k.rs[1]) / 2;
+          if (!(torso > 0.005)) return;
+          best = Math.max(best, Math.min((sh - k.lw[1]) / torso, (sh - k.rw[1]) / torso));
+        });
+      }
+      e.toss = Math.round(best * 100) / 100;
+    });
     var serves = ev.filter(function (e) { return e.still !== false; });
     // 4) フォルト: 同じ位置の人の次のサーブが poseFaultWin 内
     serves.forEach(function (e, i) {
@@ -876,7 +900,7 @@
       }
     });
     return serves.map(function (e) {
-      return { t: e.t, x: Math.round(e.x * 1000) / 1000, y: Math.round(e.y * 1000) / 1000, n: e.n, move: e.move, still: e.still, second: e.second, isSecond: !!e.isSecond };
+      return { t: e.t, x: Math.round(e.x * 1000) / 1000, y: Math.round(e.y * 1000) / 1000, n: e.n, move: e.move, still: e.still, toss: e.toss, second: e.second, isSecond: !!e.isSecond };
     });
   }
 
@@ -891,25 +915,30 @@
     var c = (serves || []).filter(function (e) { return e.still === true && e.n >= p.poseMinFrames; });
     if (!c.length) return [];
     // 腰の高さの最頻値（0.01 刻みのヒストグラムを ±poseBand でならす）
-    var best = null, bestN = -1;
-    c.forEach(function (e) {
-      var n = c.filter(function (f) { return Math.abs(f.y - e.y) <= p.poseBand; }).length;
-      if (n > bestN) { bestN = n; best = e.y; }
-    });
+    // 一番人数の多い高さではなく、「十分な数がある中で一番下（カメラに近い）」高さを選ぶ。
+    // サーブはベースラインの後ろで打つので、ネット近くの前衛の腕上げ（ボレー・スマッシュ）より必ず下に来る
+    var counts = c.map(function (e) { return c.filter(function (f) { return Math.abs(f.y - e.y) <= p.poseBand; }).length; });
+    var maxN = Math.max.apply(null, counts), best = null;
+    c.forEach(function (e, i) { if (counts[i] >= Math.max(3, maxN * p.poseBandMinFrac) && (best === null || e.y > best)) best = e.y; });
+    // その高さの帯で一番人数の多い所に寄せる
+    var near0 = c.filter(function (f) { return Math.abs(f.y - best) <= p.poseBand; });
+    var bestN = -1, b2 = best;
+    near0.forEach(function (e) { var n = c.filter(function (f) { return Math.abs(f.y - e.y) <= p.poseBand; }).length; if (n > bestN) { bestN = n; b2 = e.y; } });
+    best = b2;
     var ys = c.filter(function (f) { return Math.abs(f.y - best) <= p.poseBand; }).map(function (f) { return f.y; });
     var mode = median(ys);
     c = c.filter(function (e) { return Math.abs(e.y - mode) <= p.poseBand; });
     var pts = [];
     for (var i = 0; i < c.length; i++) {
-      var e = c[i], pt = { serves: [e.t], x: e.x };
+      var e = c[i], pt = { serves: [e.t], x: e.x, toss: e.toss };
       // 3 秒以内の別の人（ペアの相方の腕上げ等）は無視
       while (c[i + 1] && c[i + 1].t - e.t < p.poseFaultWin[0]) i++;
       var nx = c[i + 1];
-      if (nx && nx.t - e.t <= p.poseFaultWin[1] && Math.abs(nx.x - e.x) <= p.poseFaultSameX) { pt.serves.push(nx.t); i++; }
+      if (nx && nx.t - e.t <= p.poseFaultWin[1] && Math.abs(nx.x - e.x) <= p.poseFaultSameX) { pt.serves.push(nx.t); pt.toss = Math.max(pt.toss, nx.toss); i++; }
       pts.push(pt);
     }
     return pts.map(function (q) {
-      return { serveAt: q.serves[0], serves: q.serves, serveIn: q.serves.length === 1, x: q.x, baseY: Math.round(mode * 1000) / 1000 };
+      return { serveAt: q.serves[0], serves: q.serves, serveIn: q.serves.length === 1, x: q.x, toss: q.toss, baseY: Math.round(mode * 1000) / 1000 };
     });
   }
 
@@ -922,7 +951,7 @@
     p = merge(DEFAULTS, p);
     var out = [];
     posePts.forEach(function (q) {
-      out.push({ serveAt: q.serveAt, serveIn: q.serveIn, serves: q.serves, conf: 0.75, by: 'pose', hits: [] });
+      out.push({ serveAt: q.serveAt, serveIn: q.serveIn, serves: q.serves, toss: q.toss, conf: 0.75, by: 'pose', hits: [] });
     });
     (base || []).forEach(function (b) {
       // 姿勢のサーブの少し前〜ラリーが続く間（poseRallySec）に入る v0.3 の候補は、同じポイントの中とみなして捨てる
@@ -1077,6 +1106,24 @@
     return res.map(function (r) { return { side: r.side, role: r.role }; });
   }
 
+  /** 手前の選手の 0.25 秒あたりの最大の横移動（胴の長さ単位）。サーブの 1〜6 秒後（ラリーなら走る・踏み込む） */
+  function nearMoveAfter(frames, t, court, p) {
+    var fr = (frames || []).filter(function (f) { return f.t >= t + 0.75 && f.t <= t + 6; }), best = 0;
+    for (var i = 1; i < fr.length; i++) {
+      if (fr[i].t - fr[i - 1].t > 0.6) continue;
+      fr[i].persons.forEach(function (ps) {
+        var k = ps.kp;
+        if (Math.max(k.la[1], k.ra[1]) < court.netY) return;
+        var x = (k.lh[0] + k.rh[0]) / 2, torso = Math.abs((k.ls[1] + k.rs[1]) / 2 - (k.lh[1] + k.rh[1]) / 2);
+        if (!(torso > 0.005)) return;
+        var d = Infinity;
+        fr[i - 1].persons.forEach(function (o) { d = Math.min(d, Math.abs((o.kp.lh[0] + o.kp.rh[0]) / 2 - x)); });
+        if (d <= 0.06) best = Math.max(best, d / torso);
+      });
+    }
+    return best;
+  }
+
   /**
    * 1 試合ぶんのデータ（純粋関数）→ analyzeMatch の結果。
    * data = { duration, candList（音声の衝撃音候補）, frames（姿勢＋人物）, court }
@@ -1105,9 +1152,10 @@
       if (isNear && q.serveIn === false) {
         var w1 = lastServe + p.dfWindowSec;
         var swDf = sw.filter(function (e) { return e.t <= w1; }).length, hDf = hits.filter(function (h) { return h.t <= w1; }).length;
-        df = swDf === 0 && hDf === 0;
+        df = swDf === 0 && hDf === 0 && nearMoveAfter(frames, lastServe, court, p) < p.dfMaxMove;
       } else if (isNear && q.serveIn === true) df = false;
-      var rr = rallyFromTracks(frames, lastServe + 1.5, Math.max(lastServe + 2, t1 - 1.5), court, p);
+      // 展開は既定では計算しない（Owner 判断で取りやめ。rally: true の時だけ）
+      var rr = p.rally ? rallyFromTracks(frames, lastServe + 1.5, Math.max(lastServe + 2, t1 - 1.5), court, p) : { rally: null, conf: 0 };
       var roles = rolesFromFrames(frames, q.start, t1, court, p);
       (roles || []).forEach(function (r) { swingTotals[r.side] = swingTotals[r.side] || { swings: 0, roles: {} }; if (r.role) swingTotals[r.side].roles[r.role] = (swingTotals[r.side].roles[r.role] || 0) + 1; });
       sw.forEach(function (e) {
@@ -1122,7 +1170,7 @@
         rallyShots: df ? 0 : rallyShots,
         rally: df || rr.conf < p.rallyMinConf ? null : rr.rally,
         conf: Math.round((isNear ? 0.75 : 0.4) * 100) / 100,
-        detail: { by: q.by, serves: q.serves || [q.serveAt], swings: sw.length, rallyConf: rr.conf, roles: roles }
+        detail: { by: q.by, serves: q.serves || [q.serveAt], toss: q.toss, swings: sw.length, rallyConf: rr.conf, roles: roles }
       };
     });
     var near = Object.keys(swingTotals).sort().map(function (side, i) {
@@ -1130,7 +1178,100 @@
       if ((r['前衛'] || 0) + (r['後衛'] || 0) > 0) role = (r['前衛'] || 0) > (r['後衛'] || 0) ? '前衛' : '後衛';
       return { id: 'N' + (i + 1), side: side, role: role, swings: swingTotals[side].swings };
     });
+    // サーブ側: 手前のサーブ姿勢の有無を並べてならす（奥のサーブは見えないので、姿勢が無い = 奥）
+    // 手前のサーブの証拠 = サーブ姿勢があり、トスの手も上がっている（レシーブの振り抜きと区別）
+    var sm = smoothServers(out.map(function (q) { return { nearEvidence: q.detail.by === 'pose' && !(q.detail.toss < p.poseTossMin) }; }), p);
+    out.forEach(function (q, i) {
+      q.server = sm[i];
+      if (q.server === 'far') { q.firstIn = null; q.df = null; }
+    });
     return { duration: data.duration || null, points: out, players: { near: near, far: [] } };
+  }
+
+  // ===================== サーブ側（near / far）の推定 =====================
+  /**
+   * 勝者が分からない時（純粋関数）: 手前のサーブ姿勢があったポイント = 'near'、無かった = 'far' を並べ、
+   * serverMinRun 本未満の短い途切れが前後とも同じ側に挟まれていれば、前後に合わせる（サーブ側は 2 ゲーム＝8 本以上続くため）。
+   * points: [{nearEvidence: true|false}] → ['near'|'far', ...]
+   */
+  function smoothServers(points, p) {
+    p = merge(DEFAULTS, p);
+    var s = points.map(function (q) { return q.nearEvidence ? 'near' : 'far'; });
+    var runs = [];
+    s.forEach(function (v, i) { if (runs.length && runs[runs.length - 1].v === v) runs[runs.length - 1].n++; else runs.push({ v: v, i: i, n: 1 }); });
+    for (var k = 1; k + 1 < runs.length; k++) {
+      var r = runs[k];
+      if (r.n < p.serverMinRun && runs[k - 1].v === runs[k + 1].v && runs[k - 1].n >= p.serverMinRun - 1 && runs[k + 1].n >= p.serverMinRun - 1) {
+        for (var j = r.i; j < r.i + r.n; j++) s[j] = runs[k - 1].v;
+      }
+    }
+    return s;
+  }
+
+  /**
+   * 勝者が分かる時（純粋関数）: スコアを数えてゲームの区切りを決め、ソフトテニスの規則でサーブ側を決め直す。
+   * - 1 ゲーム 4 点先取（3-3 からは 2 点差）。ゲームごとにサーブのペアが交代。奇数ゲームの後にチェンジサイド
+   * - ファイナルゲーム（ゲーム数が matchGames-1 で並んだ時）: 7 点先取（6-6 からは 2 点差）、2 本ごとにサーブ交代、6 本ごとにチェンジサイド
+   * winners: ポイントごとに勝った側 'near' | 'far' | null（その時点で手前／奥にいたペア。ボール追跡などから）
+   * firstServer: 最初のゲームのサーブ側（'near'|'far'）。省略時は、手前のサーブ姿勢の証拠（nearEvidence）と最もよく合う方を選ぶ
+   * 戻り値: [{ server, game, finalGame, score: 'A-B', games: 'A-B', serverPair: 'A'|'B', nearPair: 'A'|'B' }]
+   *   （A = 最初にサーブしたペア）。winner が null のポイントでスコアが分からなくなったら、以降は score: null
+   */
+  function serversFromWinners(points, winners, p, firstServer) {
+    p = merge(DEFAULTS, p);
+    function run(first) {
+      var out = [], gA = 0, gB = 0, a = 0, b = 0, nearPair = first === 'near' ? 'A' : 'B', game = 1, known = true;
+      var finalAt = Math.floor(p.matchGames / 2); // 9 ゲームなら 4-4 でファイナル
+      for (var i = 0; i < points.length; i++) {
+        var isFinal = gA === finalAt && gB === finalAt;
+        var nPts = a + b, serverPair;
+        if (!isFinal) serverPair = game % 2 === 1 ? 'A' : 'B';
+        else {
+          // ファイナル: 最初は (game) の順番どおりのペアから 2 本ずつ
+          var firstPair = game % 2 === 1 ? 'A' : 'B';
+          serverPair = Math.floor(nPts / 2) % 2 === 0 ? firstPair : (firstPair === 'A' ? 'B' : 'A');
+        }
+        var server = serverPair === nearPair ? 'near' : 'far';
+        out.push({ server: server, game: game, finalGame: isFinal, score: known ? a + '-' + b : null, games: gA + '-' + gB, serverPair: serverPair, nearPair: nearPair });
+        var w = winners ? winners[i] : null;
+        if (w !== 'near' && w !== 'far') { known = false; continue; }
+        var wp = w === 'near' ? nearPair : (nearPair === 'A' ? 'B' : 'A');
+        if (wp === 'A') a++; else b++;
+        var target = isFinal ? 7 : 4, done = (a >= target || b >= target) && Math.abs(a - b) >= 2;
+        if (isFinal && (a + b) % 6 === 0) nearPair = nearPair === 'A' ? 'B' : 'A';
+        if (done) {
+          if (a > b) gA++; else gB++;
+          if (!isFinal && game % 2 === 1) nearPair = nearPair === 'A' ? 'B' : 'A';
+          game++; a = 0; b = 0; known = true;
+        }
+      }
+      return out;
+    }
+    if (firstServer) return run(firstServer);
+    var best = null;
+    ['near', 'far'].forEach(function (f) {
+      var r = run(f), sc = 0;
+      r.forEach(function (q, i) { if (points[i].nearEvidence != null) sc += (q.server === 'near') === !!points[i].nearEvidence ? 1 : 0; });
+      if (!best || sc > best.sc) best = { sc: sc, r: r };
+    });
+    return best.r;
+  }
+
+  /**
+   * analyzeMatch の結果に勝者を入れて、サーブ側・ゲーム・スコアを決め直す（アプリ・ボール追跡の結果から呼ぶ）。
+   * winners: points と同じ長さの 'near'|'far'|null。戻り値は新しい結果（元は変えない）。
+   */
+  function applyWinners(match, winners, opts) {
+    var p = merge(DEFAULTS, opts);
+    var pts = match.points.map(function (q) { return { nearEvidence: q.detail ? q.detail.by === 'pose' : q.server === 'near' }; });
+    var sv = serversFromWinners(pts, winners, p);
+    var out = Object.assign({}, match);
+    out.points = match.points.map(function (q, i) {
+      var r = Object.assign({}, q, { server: sv[i].server, game: sv[i].game, finalGame: sv[i].finalGame, score: sv[i].score, games: sv[i].games, winner: winners[i] || null });
+      if (r.server === 'far') { r.firstIn = null; r.df = null; }
+      return r;
+    });
+    return out;
   }
 
   /** 枠の重なりで同じ人が 2 回出たら、見えている度合いの高い方を残す */
@@ -1156,11 +1297,12 @@
     var onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : function () {};
     var p = merge(DEFAULTS, opts), t0 = now();
     return detectPoints(file, Object.assign({}, opts, { useVideo: false, onProgress: function (x) { onProgress(0.1 * x); } })).then(function (ap) {
-      var meta = { version: '0.5.0-match', audioMs: Math.round(now() - t0), duration: ap.meta.duration || null };
-      return analyzePoses(file, [[0, Infinity]], { step: p.poseStep, people: true, detEvery: p.matchDetEvery, onProgress: function (x) { onProgress(0.1 + 0.9 * x); } })
+      var meta = { version: '0.6.0-match', audioMs: Math.round(now() - t0), duration: ap.meta.duration || null };
+      // 人物検出（奥の選手の位置）は展開のためだけなので、rally: true の時だけ
+      return analyzePoses(file, [[0, Infinity]], { step: p.poseStep, people: !!p.rally, detEvery: p.matchDetEvery, onProgress: function (x) { onProgress(0.1 + 0.9 * x); } })
         .then(function (res) {
           var r = matchFromData({ duration: meta.duration, candList: ap.meta.candList, frames: res.frames, court: opts.court }, p);
-          meta.poseFrames = res.frames.length; meta.model = res.model + ' + EfficientDet-Lite0';
+          meta.poseFrames = res.frames.length; meta.model = res.model + (p.rally ? ' + EfficientDet-Lite0' : '');
           meta.totalMs = Math.round(now() - t0); meta.courtGiven = !!opts.court;
           r.meta = meta; onProgress(1); return r;
         })
@@ -1208,6 +1350,9 @@
     swingsFromPoses: swingsFromPoses,
     rolesFromFrames: rolesFromFrames,
     matchFromData: matchFromData,
+    smoothServers: smoothServers,
+    serversFromWinners: serversFromWinners,
+    applyWinners: applyWinners,
     analyzeMatch: analyzeMatch,
     COURT_GUESS: COURT_GUESS,
     pointsFromPoses: pointsFromPoses,

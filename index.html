@@ -360,7 +360,7 @@ function vAutoNew(){
   const today=new Date().toISOString().slice(0,10);
   const ok=!!window.STNAnalyzer;
   $('#app').innerHTML=`<div class="card"><h2>試合動画を選ぶ</h2>
-   <p class="hint">ベースライン後方から撮った試合動画を選ぶと、自動でポイント・サーブ・展開などを数えます。動画はこの端末の中だけで解析し、外には送りません。30分の動画でPCなら10分前後かかります（初回は解析用のAIモデル約22MBを読み込みます）。</p>
+   <p class="hint">ベースライン後方から撮った試合動画を選ぶと、自動でポイント・サーブ・展開などを数えます。動画はこの端末の中だけで解析し、外には送りません。30分の動画でPCなら3〜10分かかります（初回は解析用のAIモデル約22MBを読み込みます）。</p>
    <input type="file" id="af" accept="video/*">
    <div id="courtBox" hidden style="margin-top:10px"><h2>コートの位置を教えてください（1回だけ）</h2>
     <p class="hint" id="courtMsg"></p>
