@@ -48,6 +48,7 @@
     padAfterSec: 2.0,         // ポイント終了 = 最後の打球 + padAfter
     // --- 映像の動き量（動画ファイルでは既定で使う。2026-11-29 の実動画で決めた値） ---
     useVideo: 'auto',         // 'auto'=動画なら使う / true / false
+    usePose: 'auto',          // v0.4: 動画なら姿勢推定を使う（モデルを CDN から読めなければ v0.3 に戻る）。false で v0.3
     motionIntervalSec: 0.5,   // 動き量を測る間隔
     motionRoi: [0.39, 0.83],  // 動きを見る範囲（画面の高さの割合。空・スコア表示・手前の観客を除く）
     motionPreSec: 2,          // サーブ前の「静か」を見る長さ（v0.3 で 3→2）
@@ -65,7 +66,22 @@
     fuseFaultGapSec: 8,       // 強い音 1 つの後 8 秒以内に次のまとまり → 1st フォルト
     fuseAudioLeadSec: 0.4,    // 音（ボールを打った瞬間）は、目で見たサーブの構えより約 0.4 秒遅い
     fuseMergeSec: 3,          // 映像と音声の開始候補がこれ以内なら同じサーブ
-    fuseMinGapSec: 12         // ポイント開始どうしの最小間隔（両方の根拠がある候補を優先）
+    fuseMinGapSec: 12,        // ポイント開始どうしの最小間隔（両方の根拠がある候補を優先）
+    // --- 姿勢推定（v0.4 試作） ---
+    poseMinVis: 0.3,          // 手首の見えている度合いの下限
+    poseArmUp: 0.15,          // 手首が鼻より胴の長さ×これ以上 上なら「腕が上」
+    poseJoinSec: 0.75,        // これ以内の「腕が上」は 1 つの動作
+    poseSameX: 0.06,          // 同じ人とみなす横位置の差（画面幅の割合）
+    poseStillSec: 1.5,        // サーブ前に止まっているかを見る長さ
+    poseStillMove: 1.1,       // その間の腰の動き（胴の長さ単位）がこれ以下なら「止まっている」
+    poseFaultWin: [3, 12],    // 同じ人のサーブ姿勢がこの間にもう一度 → 1st フォルト
+    poseFaultSameX: 0.1,
+    poseMinFrames: 1,         // 「腕が上」がこれ以上のフレームで続いたものだけサーブ候補（ラリー中の一瞬の振りを除く）
+    poseBand: 0.05,           // サーブ位置（腰の高さ）の最頻値 ± これ以内だけ残す（＝手前のベースライン）
+    poseStep: 0.25,           // 姿勢推定をかける間隔（秒）
+    poseWindow: [-5, 13],     // v0.3 の各候補の前後この範囲に姿勢推定をかける
+    posePointMergeSec: 6,     // 姿勢のサーブのこれだけ前〜
+    poseRallySec: 15           // 最後のサーブのこれだけ後までにある v0.3 の候補は同じポイントとみなす
   };
 
   function merge(a, b) {
@@ -549,6 +565,7 @@
     var p = merge(DEFAULTS, opts);
     var isVideo = /^video\//.test(file.type || '') || /\.(mp4|mov|m4v|webm)$/i.test(file.name || '');
     var useVideo = p.useVideo === 'auto' ? isVideo : !!p.useVideo;
+    var usePose = useVideo && (p.usePose === 'auto' ? true : !!p.usePose);
     var share = useVideo ? 0.4 : 1; // 進み具合: 音声 40%・映像 60%
     var audioProg = onProgress;
     onProgress = function (x) { audioProg(x * share); };
@@ -574,8 +591,7 @@
           return pts;
         });
       });
-    return run.then(function (pts) {
-      if (!useVideo) { audioProg(1); return pts; }
+    function motionPath(pts) {
       return analyzeMotion(file, { intervalSec: p.motionIntervalSec, roi: p.motionRoi, rate: p.motionRate, onProgress: function (x) { audioProg(share + (1 - share) * x); } })
         .then(function (m) {
           var r = fusePoints(m, pts.meta.candList, p);
@@ -585,6 +601,26 @@
           audioProg(1); return r;
         })
         .catch(function (e) { pts.meta.motionError = String(e && e.message || e); audioProg(1); return pts; });
+    }
+    return run.then(function (pts) {
+      if (!useVideo) { audioProg(1); return pts; }
+      if (!usePose) return motionPath(pts);
+      // v0.4: 姿勢推定（CDN からモデルを読む）。読めない・失敗したら v0.3（動き量＋音声）に戻る
+      var tp = now();
+      return analyzePoses(file, [[0, Infinity]], { step: p.poseStep, onProgress: function (x) { audioProg(share + (1 - share) * x); } })
+        .then(function (res) {
+          var base = fusePoints([], pts.meta.candList, p);
+          var serves = servesFromPoses(res.frames, p);
+          var r = mergePosePoints(base, pointsFromPoses(serves, p), p);
+          var meta = pts.meta; meta.method += '+pose'; meta.poseFrames = res.frames.length; meta.poseServes = serves.length;
+          meta.poseMs = Math.round(now() - tp); meta.totalMs = Math.round(now() - t0); meta.model = res.model;
+          Object.defineProperty(r, 'meta', { enumerable: false, value: meta });
+          audioProg(1); return r;
+        })
+        .catch(function (e) {
+          pts.meta.poseError = String(e && e.message || e);
+          return motionPath(pts);
+        });
     });
   }
 
@@ -650,6 +686,218 @@
     });
   }
 
+  // ===================== 姿勢推定（v0.4 試作） =====================
+  // MediaPipe Tasks Vision の PoseLandmarker（Apache-2.0）を CDN から読み込む。動画・フレームは外に送らない（モデルを受け取るだけ）。
+  var POSE_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  var POSE_MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+  // 残す関節（MediaPipe の番号）: 鼻, 左右の肩, 左右の肘, 左右の手首, 左右の腰, 左右の足首
+  var KP = { nose: 0, ls: 11, rs: 12, le: 13, re: 14, lw: 15, rw: 16, lh: 23, rh: 24, la: 27, ra: 28 };
+  var posePromise = null;
+
+  function loadPoseModel(opts) {
+    opts = opts || {};
+    if (posePromise) return posePromise;
+    var cdn = opts.cdn || POSE_CDN, model = opts.model || POSE_MODEL;
+    posePromise = import(cdn + '/vision_bundle.mjs').then(function (mp) {
+      return mp.FilesetResolver.forVisionTasks(cdn + '/wasm').then(function (fs) {
+        function make(delegate) {
+          return mp.PoseLandmarker.createFromOptions(fs, {
+            baseOptions: { modelAssetPath: model, delegate: delegate },
+            runningMode: 'IMAGE', numPoses: opts.numPoses || 4,
+            minPoseDetectionConfidence: 0.3, minPosePresenceConfidence: 0.3, minTrackingConfidence: 0.3
+          });
+        }
+        return make(opts.delegate || 'GPU').catch(function () { return make('CPU'); });
+      });
+    });
+    posePromise.catch(function () { posePromise = null; }); // 失敗したら次回また試す
+    return posePromise;
+  }
+
+  /**
+   * 指定した時間帯 windows=[[t0,t1],...] を step 秒ごとにシークし、各フレームの人の姿勢を取る。
+   * 小さく写る選手のため、画面を重なりのある複数の枠（tiles: [x0,y0,x1,y1] の割合）に分けて推定し、重複を除く。
+   * 戻り値: { frames: [{t, persons: [{kp: {nose:[x,y,vis],...}}]}], model }
+   */
+  function analyzePoses(file, windows, opts) {
+    opts = opts || {};
+    var step = opts.step || 0.25, onProgress = opts.onProgress || function () {};
+    var tiles = opts.tiles ? (typeof opts.tiles === 'string' ? JSON.parse(opts.tiles) : opts.tiles)
+      : [[0, 0.25, 0.55, 1], [0.45, 0.25, 1, 1]];
+    var maxSide = opts.maxSide || 640;
+    return loadPoseModel(opts).then(function (lm) {
+      return new Promise(function (resolve, reject) {
+        var v = document.createElement('video');
+        v.muted = true; v.playsInline = true; v.preload = 'auto';
+        var url = URL.createObjectURL(file); v.src = url;
+        var cv = document.createElement('canvas'), g = cv.getContext('2d');
+        var times = [], frames = [], k = 0;
+        v.onerror = function () { URL.revokeObjectURL(url); reject(new Error('映像を読めません')); };
+        v.onloadeddata = function () {
+          var W = v.videoWidth, H = v.videoHeight;
+          windows.forEach(function (w) {
+            var end = Math.min(w[1], v.duration);
+            for (var t = Math.max(0, w[0]); t <= end + 1e-6; t += step) times.push(Math.round(t * 100) / 100);
+          });
+          times.sort(function (a, b) { return a - b; });
+          times = times.filter(function (t, i) { return i === 0 || t > times[i - 1]; });
+          function next() {
+            if (k >= times.length || times[k] > v.duration) { URL.revokeObjectURL(url); resolve({ frames: frames, model: 'MediaPipe PoseLandmarker lite' }); return; }
+            v.currentTime = times[k];
+          }
+          v.onseeked = function () {
+            var persons = [];
+            tiles.forEach(function (tl) {
+              var sx = tl[0] * W, sy = tl[1] * H, sw = (tl[2] - tl[0]) * W, sh = (tl[3] - tl[1]) * H;
+              var sc = Math.min(opts.maxScale || 1.5, maxSide / Math.max(sw, sh));
+              cv.width = Math.round(sw * sc); cv.height = Math.round(sh * sc);
+              g.drawImage(v, sx, sy, sw, sh, 0, 0, cv.width, cv.height);
+              var res = lm.detect(cv);
+              (res.landmarks || []).forEach(function (L) {
+                var kp = {}, vis = 0;
+                for (var name in KP) {
+                  var q = L[KP[name]];
+                  kp[name] = [Math.round((tl[0] + q.x * (tl[2] - tl[0])) * 1000) / 1000, Math.round((tl[1] + q.y * (tl[3] - tl[1])) * 1000) / 1000, Math.round((q.visibility || 0) * 100) / 100];
+                  vis += kp[name][2];
+                }
+                persons.push({ kp: kp, vis: vis });
+              });
+            });
+            frames.push({ t: times[k], persons: dedupePersons(persons) });
+            k++; onProgress(k / times.length); next();
+          };
+          next();
+        };
+      });
+    });
+  }
+
+  /**
+   * 姿勢の列 → サーブの候補（純粋関数）。
+   * 1) 各フレーム・各人で「手首が頭（鼻）より上」かを見る（胴の長さで正規化: (鼻y − 手首y)/胴 ≥ poseArmUp）
+   * 2) 近い時刻（poseJoinSec 以内）・近い位置（横 poseSameX 以内）の「腕が上」を 1 つの出来事にまとめる
+   * 3) サーブらしさ: 出来事の直前 poseStillSec 秒、その人の腰があまり動いていない（構えて止まっている）
+   * 4) 同じ位置の人のサーブが poseFaultWin 秒の間に 2 回 → 1 回目は 1st フォルト
+   * 戻り値: [{t, x, y, still, second}]（t = 腕が上がった最初の時刻）
+   */
+  function servesFromPoses(frames, p) {
+    p = merge(DEFAULTS, p);
+    var ups = [], track = [];
+    (frames || []).forEach(function (f) {
+      (f.persons || []).forEach(function (ps) {
+        var k = ps.kp, torso = Math.abs((k.ls[1] + k.rs[1]) / 2 - (k.lh[1] + k.rh[1]) / 2);
+        if (!(torso > 0.005)) return;
+        var hx = (k.lh[0] + k.rh[0]) / 2, hy = (k.lh[1] + k.rh[1]) / 2;
+        track.push({ t: f.t, x: hx, y: hy, torso: torso });
+        var best = -Infinity;
+        ['lw', 'rw'].forEach(function (w) { if (k[w][2] >= p.poseMinVis) best = Math.max(best, (k.nose[1] - k[w][1]) / torso); });
+        if (best >= p.poseArmUp) ups.push({ t: f.t, x: hx, y: hy, torso: torso, s: best });
+      });
+    });
+    // 2) まとめる
+    var ev = [];
+    ups.forEach(function (u) {
+      var e = null;
+      for (var i = ev.length - 1; i >= 0 && u.t - ev[i].t1 <= p.poseJoinSec; i--) if (Math.abs(ev[i].x - u.x) <= p.poseSameX) { e = ev[i]; break; }
+      if (e) { e.t1 = u.t; e.n++; e.s = Math.max(e.s, u.s); } else ev.push({ t: u.t, t1: u.t, x: u.x, y: u.y, torso: u.torso, n: 1, s: u.s });
+    });
+    // 3) 直前に止まっていたか（同じ人 = 近い位置の腰の動き）
+    ev.forEach(function (e) {
+      var prev = track.filter(function (q) { return q.t < e.t && q.t >= e.t - p.poseStillSec && Math.abs(q.x - e.x) <= p.poseSameX * 1.5; });
+      if (prev.length < 2) { e.still = null; return; }
+      var xs = prev.map(function (q) { return q.x; }), ys = prev.map(function (q) { return q.y; });
+      var move = (Math.max.apply(null, xs) - Math.min.apply(null, xs) + Math.max.apply(null, ys) - Math.min.apply(null, ys)) / e.torso;
+      e.move = Math.round(move * 100) / 100;
+      e.still = move <= p.poseStillMove;
+    });
+    var serves = ev.filter(function (e) { return e.still !== false; });
+    // 4) フォルト: 同じ位置の人の次のサーブが poseFaultWin 内
+    serves.forEach(function (e, i) {
+      e.second = false;
+      for (var j = i + 1; j < serves.length; j++) {
+        var d = serves[j].t - e.t;
+        if (d > p.poseFaultWin[1]) break;
+        if (d >= p.poseFaultWin[0] && Math.abs(serves[j].x - e.x) <= p.poseFaultSameX) { e.second = true; serves[j].isSecond = true; break; }
+      }
+    });
+    return serves.map(function (e) {
+      return { t: e.t, x: Math.round(e.x * 1000) / 1000, y: Math.round(e.y * 1000) / 1000, n: e.n, move: e.move, still: e.still, second: e.second, isSecond: !!e.isSecond };
+    });
+  }
+
+  /**
+   * サーブの候補（servesFromPoses）→ 手前のペアのサーブで始まるポイント（純粋関数）。
+   * - 止まっていて（still）、腕が上が poseMinFrames 枚以上続いたものだけ
+   * - 腰の高さ（y）の最頻値 ± poseBand の帯だけ（手前のベースラインに立っている人。動画ごとに自動で決まる）
+   * - 同じ人のサーブが poseFaultWin 秒以内に続いたら、1 つのポイント（1st フォルト → 2nd）
+   */
+  function pointsFromPoses(serves, p) {
+    p = merge(DEFAULTS, p);
+    var c = (serves || []).filter(function (e) { return e.still === true && e.n >= p.poseMinFrames; });
+    if (!c.length) return [];
+    // 腰の高さの最頻値（0.01 刻みのヒストグラムを ±poseBand でならす）
+    var best = null, bestN = -1;
+    c.forEach(function (e) {
+      var n = c.filter(function (f) { return Math.abs(f.y - e.y) <= p.poseBand; }).length;
+      if (n > bestN) { bestN = n; best = e.y; }
+    });
+    var ys = c.filter(function (f) { return Math.abs(f.y - best) <= p.poseBand; }).map(function (f) { return f.y; });
+    var mode = median(ys);
+    c = c.filter(function (e) { return Math.abs(e.y - mode) <= p.poseBand; });
+    var pts = [];
+    for (var i = 0; i < c.length; i++) {
+      var e = c[i], pt = { serves: [e.t], x: e.x };
+      // 3 秒以内の別の人（ペアの相方の腕上げ等）は無視
+      while (c[i + 1] && c[i + 1].t - e.t < p.poseFaultWin[0]) i++;
+      var nx = c[i + 1];
+      if (nx && nx.t - e.t <= p.poseFaultWin[1] && Math.abs(nx.x - e.x) <= p.poseFaultSameX) { pt.serves.push(nx.t); i++; }
+      pts.push(pt);
+    }
+    return pts.map(function (q) {
+      return { serveAt: q.serves[0], serves: q.serves, serveIn: q.serves.length === 1, x: q.x, baseY: Math.round(mode * 1000) / 1000 };
+    });
+  }
+
+  /**
+   * v0.3 のポイント（fusePoints）に姿勢のポイントを重ねる（v0.4 試作）。
+   * 姿勢のポイント（手前のペアのサーブ）はそのまま使い、serveAt・serveIn を姿勢から出す（by に 'pose' を付ける）。
+   * 姿勢のポイントから posePointMergeSec 以上離れた v0.3 のポイント（奥のペアのサーブ等）は残し、serveIn は null。
+   */
+  function mergePosePoints(base, posePts, p) {
+    p = merge(DEFAULTS, p);
+    var out = [];
+    posePts.forEach(function (q) {
+      out.push({ serveAt: q.serveAt, serveIn: q.serveIn, serves: q.serves, conf: 0.75, by: 'pose', hits: [] });
+    });
+    (base || []).forEach(function (b) {
+      // 姿勢のサーブの少し前〜ラリーが続く間（poseRallySec）に入る v0.3 の候補は、同じポイントの中とみなして捨てる
+      var near = posePts.some(function (q) {
+        var last = q.serves[q.serves.length - 1];
+        return b.serveAt >= q.serveAt - p.posePointMergeSec && b.serveAt <= last + p.poseRallySec;
+      });
+      if (!near) out.push({ serveAt: b.serveAt, serveIn: null, conf: Math.min(b.conf, 0.45), by: b.by || 'v0.3', hits: b.hits || [] });
+    });
+    out.sort(function (a, b) { return a.serveAt - b.serveAt; });
+    out.forEach(function (q, k) {
+      var nx = out[k + 1] ? out[k + 1].serveAt - 1 : Infinity;
+      q.start = r2(Math.max(0, q.serveAt - 1)); q.end = r2(Math.min(nx, q.serveAt + p.motionMaxPointSec));
+      q.serveAt = r2(q.serveAt);
+    });
+    return out;
+  }
+
+  /** 枠の重なりで同じ人が 2 回出たら、見えている度合いの高い方を残す */
+  function dedupePersons(ps) {
+    ps.sort(function (a, b) { return b.vis - a.vis; });
+    var out = [];
+    ps.forEach(function (p) {
+      var c = hipCenter(p.kp);
+      if (out.every(function (o) { var d = hipCenter(o.kp); return Math.hypot(c[0] - d[0], c[1] - d[1]) > 0.03; })) out.push(p);
+    });
+    return out.map(function (p) { return { kp: p.kp }; });
+  }
+  function hipCenter(kp) { return [(kp.lh[0] + kp.rh[0]) / 2, (kp.lh[1] + kp.rh[1]) / 2]; }
+
   /** 不等間隔の [{t, motion}] を step 間隔に並べ直す（各区間の平均。空いた所は直前の値） */
   function resample(raw, step, dur) {
     var n = Math.floor((dur || (raw.length ? raw[raw.length - 1].t : 0)) / step);
@@ -664,7 +912,7 @@
   }
 
   return {
-    version: '0.3.0',
+    version: '0.4.0',
     DEFAULTS: DEFAULTS,
     detectPoints: detectPoints,
     detectPointsFromSamples: detectPointsFromSamples,
@@ -672,6 +920,11 @@
     refineWithMotion: refineWithMotion,
     pointsFromMotion: pointsFromMotion,
     fusePoints: fusePoints,
+    loadPoseModel: loadPoseModel,
+    analyzePoses: analyzePoses,
+    servesFromPoses: servesFromPoses,
+    pointsFromPoses: pointsFromPoses,
+    mergePosePoints: mergePosePoints,
     core: {
       motionStarts: motionStarts, resample: resample,
       hopEnergyFromBuffer: hopEnergyFromBuffer,
