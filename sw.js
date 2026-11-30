@@ -1,4 +1,4 @@
-const C='stn-v8',F=['./','index.html','manifest.json','icon.svg','analyzer.js'];
+const C='stn-v9',F=['./','index.html','manifest.json','icon.svg','analyzer.js'];
 // 姿勢推定のライブラリ・モデル（CDN）は一度読んだら端末に保存し、オフラインでも使えるようにする
 const CDN=/^https:\/\/(cdn\.jsdelivr\.net\/npm\/@mediapipe\/|storage\.googleapis\.com\/mediapipe-models\/)/;
 self.addEventListener('install',e=>e.waitUntil(caches.open(C).then(c=>c.addAll(F))));
