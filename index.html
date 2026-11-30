@@ -194,14 +194,14 @@ function videoCard(m){
   return `<div class="card"><h2>動画</h2>
    <div class="seg"><button id="mark">ポイント開始を記録（S）</button></div>
    <p class="hint">開始: ${startMark!=null?fmt(startMark):'未記録（前のポイントの終わりから）'}　／ スペース=再生・停止、←→=5秒移動</p>
-   ${an}
-   ${cands.length?`<h2 style="margin-top:12px">自動の候補（残り${cands.length}）</h2><div class="cands">${cands.slice(0,40).map(c=>`<button data-c="${c.i}" class="${candIdx===c.i?'on':''}">${fmt(c.start)}${c.serveIn===false?' 1st×':c.serveIn?' 1st○':''}</button>`).join('')}</div><p class="hint">候補を押すとその場面へ飛びます。見て確かめてから下で記録してください。</p>`:''}
+   ${an}${window.STNAnalyzer&&!m.cands?'<p class="hint">30分の動画で5〜10分ほどかかります。解析中は画面を開いたままにしてください。</p>':''}
+   ${cands.length?`<h2 style="margin-top:12px">自動の候補（残り${cands.length}）</h2><div class="cands">${cands.slice(0,40).map(c=>`<button data-c="${c.i}" class="${candIdx===c.i?'on':''}">${fmt(c.start)}</button>`).join('')}</div><p class="hint">候補を押すとその場面へ飛びます。見て確かめてから下で記録してください。</p>`:''}
   </div>`;
 }
 function bindVideo(m){
   const f=$('#vf');if(f)f.onchange=()=>{if(f.files[0]){setVideo(m,f.files[0]);showVideo(m);render()}};
   const mk=$('#mark');if(mk)mk.onclick=()=>{startMark=vid().currentTime;render()};
-  document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>{const c=m.cands[+b.dataset.c];candIdx=+b.dataset.c;startMark=c.start;if(c.serveIn!=null)sv=c.serveIn?1:2;seek(c.start);render()});
+  document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>{const c=m.cands[+b.dataset.c];candIdx=+b.dataset.c;startMark=c.start;seek(c.start);render()});
   const au=$('#auto');if(au)au.onclick=async()=>{
     au.disabled=true;
     try{const r=await window.STNAnalyzer.detectPoints(vfile,{onProgress:x=>au.textContent='解析中… '+Math.round(x*100)+'%'});

@@ -50,14 +50,22 @@
     useVideo: 'auto',         // 'auto'=動画なら使う / true / false
     motionIntervalSec: 0.5,   // 動き量を測る間隔
     motionRoi: [0.39, 0.83],  // 動きを見る範囲（画面の高さの割合。空・スコア表示・手前の観客を除く）
-    motionPreSec: 3,          // サーブ前の「静か」を見る長さ
-    motionPostSec: 3,         // サーブ後の「動き出し」を見る長さ
+    motionPreSec: 2,          // サーブ前の「静か」を見る長さ（v0.3 で 3→2）
+    motionPostSec: 2,         // サーブ後の「動き出し」を見る長さ（v0.3 で 3→2）
     motionQuietQ: 0.3,        // 静か = 試合全体の動き量の下位 30% 以下
     motionRise: 1.2,          // 動き出し = 前の 1.2 倍以上
     motionMinGapSec: 10,      // ポイントの開始どうしの最小間隔
     motionFaultWin: [3, 9],   // 開始の 3〜9 秒後にもう一度「静か→動き出し」があれば 1st フォルト（2nd サーブ）とみなす
     motionFaultRise: 1.5,
-    motionMaxPointSec: 45     // 1ポイントの最長
+    motionMaxPointSec: 45,    // 1ポイントの最長
+    motionRate: 8,            // 動き量を取る時の再生速度（16 にすると約半分の時間だが、配信動画で開始の一致が大きく落ちた）
+    // --- 映像＋音声の合わせ方（v0.3。2026-11-29 配信・2026-11-30 自撮りの 2 本で決めた値） ---
+    fuseHitPercentile: 0.95,  // 音声は「その動画の衝撃音の上位 5%」だけ使う（手前のペアの打球。動画ごとの音量差に強い）
+    fuseRallyGapSec: 4,       // 強い音のまとまり = 同じラリー
+    fuseFaultGapSec: 8,       // 強い音 1 つの後 8 秒以内に次のまとまり → 1st フォルト
+    fuseAudioLeadSec: 0.4,    // 音（ボールを打った瞬間）は、目で見たサーブの構えより約 0.4 秒遅い
+    fuseMergeSec: 3,          // 映像と音声の開始候補がこれ以内なら同じサーブ
+    fuseMinGapSec: 12         // ポイント開始どうしの最小間隔（両方の根拠がある候補を優先）
   };
 
   function merge(a, b) {
@@ -247,7 +255,13 @@
     var pts = buildPoints(bursts, p);
     var out = pts.slice();
     Object.defineProperty(out, 'meta', { enumerable: false, value: {
-      hits: hits.length, bursts: bursts.length, faultGapSec: r2(pts.faultGapSec), params: p, hitList: hits
+      hits: hits.length, bursts: bursts.length, faultGapSec: r2(pts.faultGapSec), params: p, hitList: hits,
+      // 映像と合わせる時のための、ゆるい条件で拾った衝撃音の候補（強さは後で動画ごとの順位で切る）
+      candList: (function () {
+        var c = pickHits(env, merge(p, { thresholdDb: 3, attackDb: 4, decayDb: 4, relFloorDb: 999 }));
+        if (timeMap) c.forEach(function (h) { h.t = timeMap(h.t); });
+        return c;
+      })()
     } });
     return out;
   }
@@ -339,6 +353,55 @@
     return pts;
   }
 
+  /**
+   * 映像の動き量と音声の衝撃音候補を合わせてポイントにする（v0.3・動画の既定）。
+   * - 音声: その動画の衝撃音の上位 (1-fuseHitPercentile) だけ残し、v0.1 と同じ組み立て（間隔でまとまり → 1打だけ＋すぐ次 = フォルト）
+   * - 映像: motionStarts（止まる→動き出す、少し後にもう一度 = フォルト）
+   * - 両方の開始候補を時刻順に並べ、fuseMergeSec 以内は同じサーブとみなす。最小間隔 fuseMinGapSec で、両方の根拠がある候補を優先して残す
+   * - serveIn: どちらかが false なら false、どちらかが true なら true
+   */
+  function fusePoints(motion, cands, p) {
+    var hs = (cands || []).slice();
+    var cut = hs.length ? quantile(hs.map(function (h) { return h.db; }), p.fuseHitPercentile) : Infinity;
+    var strong = hs.filter(function (h) { return h.db >= cut; });
+    var pa = merge(p, { rallyGapSec: p.fuseRallyGapSec, faultGapSec: p.fuseFaultGapSec, autoFaultGap: false });
+    var ap = strong.length ? buildPoints(groupBursts(strong, pa), pa) : [];
+    var all = ap.map(function (q) { return { t: q.serveAt - p.fuseAudioLeadSec, a: q.serveIn, m: undefined, src: 'a' }; });
+    var pm = merge(p, { motionMinGapSec: p.fuseMinGapSec });
+    (motion && motion.length ? motionStarts(motion, pm) : []).forEach(function (s) {
+      all.push({ t: s.t, a: undefined, m: !s.second, src: 'm' });
+    });
+    all.sort(function (x, y) { return x.t - y.t; });
+    var g = [];
+    all.forEach(function (c) {
+      var l = g[g.length - 1];
+      if (l && c.t - l.t0 <= p.fuseMergeSec) {
+        if (c.src === 'm') { l.tm = c.t; l.m = c.m; } else { l.ta = c.t; l.a = c.a; }
+        l.src += c.src;
+      } else {
+        g.push({ t0: c.t, tm: c.src === 'm' ? c.t : null, ta: c.src === 'a' ? c.t : null, m: c.m, a: c.a, src: c.src });
+      }
+    });
+    g.forEach(function (x) { x.both = x.tm != null && x.ta != null; x.t = x.tm != null ? x.tm : x.ta; });
+    var order = g.slice().sort(function (x, y) { return (y.both ? 1 : 0) - (x.both ? 1 : 0) || x.t - y.t; });
+    var take = [];
+    order.forEach(function (x) { if (take.every(function (y) { return Math.abs(y.t - x.t) >= p.fuseMinGapSec; })) take.push(x); });
+    take.sort(function (x, y) { return x.t - y.t; });
+    return take.map(function (x, k) {
+      var nx = take[k + 1] ? take[k + 1].t - 1 : Infinity;
+      var start = Math.max(0, x.t - 1), end = Math.min(nx, x.t + p.motionMaxPointSec);
+      var serveIn = x.a === false || x.m === false ? false : (x.a === true || x.m === true ? true : null);
+      var h = strong.filter(function (q) { return q.t >= start && q.t < end; });
+      return {
+        start: r2(start), end: r2(end), serveAt: r2(x.t),
+        hits: h.map(function (q) { return r2(q.t); }),
+        serveIn: serveIn,
+        conf: x.both ? 0.7 : 0.45,
+        by: x.both ? 'audio+motion' : (x.tm != null ? 'motion' : 'audio')
+      };
+    });
+  }
+
   /** 2枚の縮小グレースケール画像の平均絶対差（0..255） */
   function frameDiff(a, b) {
     var s = 0;
@@ -347,6 +410,8 @@
   }
 
   // ===================== ブラウザ部分（音声の取り出し・映像） =====================
+
+  function now() { return typeof performance !== 'undefined' ? performance.now() : Date.now(); }
 
   function isMobile() {
     return typeof navigator !== 'undefined' && /iPhone|iPad|Android|Mobile/i.test(navigator.userAgent || '');
@@ -379,8 +444,27 @@
       });
     }).then(function (buf) {
       onProgress(0.6);
-      return { samples: downmix(buf), sampleRate: buf.sampleRate, duration: buf.duration };
+      return { buffer: buf, sampleRate: buf.sampleRate, duration: buf.duration };
     });
+  }
+
+  /**
+   * AudioBuffer → hop ごとの高域エネルギー。モノラルへの混ぜ合わせを 64k サンプルずつ行い、
+   * 全体のモノラル配列（19分で約 70MB）を作らない。
+   */
+  function hopEnergyFromBuffer(buf, p) {
+    var sr = buf.sampleRate, hop = Math.max(1, Math.round(p.hopSec * sr));
+    var n = buf.numberOfChannels, L = buf.length, CH = 65536, tmp = new Float32Array(CH), st = null;
+    var chans = [];
+    for (var c = 0; c < n; c++) chans.push(buf.getChannelData(c));
+    for (var o = 0; o < L; o += CH) {
+      var m = Math.min(CH, L - o), x = n === 1 ? chans[0].subarray(o, o + m) : tmp.subarray(0, m);
+      if (n > 1) {
+        for (var i = 0; i < m; i++) { var v = 0; for (c = 0; c < n; c++) v += chans[c][o + i]; x[i] = v / n; }
+      }
+      st = highpassEnergy(x, sr, p.hpHz, hop, st);
+    }
+    return { out: st ? st.out : [], hop: hop, sr: sr };
   }
 
   /**
@@ -468,13 +552,16 @@
     var share = useVideo ? 0.4 : 1; // 進み具合: 音声 40%・映像 60%
     var audioProg = onProgress;
     onProgress = function (x) { audioProg(x * share); };
+    var t0 = now();
     var limit = p.maxDecodeBytes || (isMobile() ? 400e6 : 1200e6);
     var tooBig = file.size > limit;
     var A = tooBig ? Promise.reject(new Error('too big')) : decodeWhole(file, p.sampleRate, onProgress).then(function (a) {
       // 解析はメインスレッドで数秒（30分でも）。UI が描画できるよう一拍置く
       return new Promise(function (r) { setTimeout(r, 0); }).then(function () {
-        var pts = detectPointsFromSamples(a.samples, a.sampleRate, opts);
-        pts.meta.method = 'decode'; pts.meta.duration = a.duration;
+        var pp = merge(DEFAULTS, opts), he = hopEnergyFromBuffer(a.buffer, pp);
+        pp.hopSec = he.hop / he.sr;
+        var pts = pointsFromHopEnergy(he.out, he.hop, pp);
+        pts.meta.method = 'decode'; pts.meta.duration = a.duration; pts.meta.audioMs = Math.round(now() - t0);
         return pts;
       });
     });
@@ -489,10 +576,11 @@
       });
     return run.then(function (pts) {
       if (!useVideo) { audioProg(1); return pts; }
-      return analyzeMotion(file, { intervalSec: p.motionIntervalSec, roi: p.motionRoi, onProgress: function (x) { audioProg(share + (1 - share) * x); } })
+      return analyzeMotion(file, { intervalSec: p.motionIntervalSec, roi: p.motionRoi, rate: p.motionRate, onProgress: function (x) { audioProg(share + (1 - share) * x); } })
         .then(function (m) {
-          var r = pointsFromMotion(m, pts.meta.hitList, p);
+          var r = fusePoints(m, pts.meta.candList, p);
           var meta = pts.meta; meta.method += '+motion'; meta.motionSamples = m.length; meta.audioPoints = pts.length;
+          meta.totalMs = Math.round(now() - t0); meta.motionMs = meta.totalMs - (meta.audioMs || 0);
           Object.defineProperty(r, 'meta', { enumerable: false, value: meta });
           audioProg(1); return r;
         })
@@ -576,15 +664,17 @@
   }
 
   return {
-    version: '0.2.0',
+    version: '0.3.0',
     DEFAULTS: DEFAULTS,
     detectPoints: detectPoints,
     detectPointsFromSamples: detectPointsFromSamples,
     analyzeMotion: analyzeMotion,
     refineWithMotion: refineWithMotion,
     pointsFromMotion: pointsFromMotion,
+    fusePoints: fusePoints,
     core: {
       motionStarts: motionStarts, resample: resample,
+      hopEnergyFromBuffer: hopEnergyFromBuffer,
       highpassEnergy: highpassEnergy, onsetEnvelope: onsetEnvelope, pickHits: pickHits,
       groupBursts: groupBursts, estimateFaultGap: estimateFaultGap, buildPoints: buildPoints,
       pointsFromHopEnergy: pointsFromHopEnergy, frameDiff: frameDiff, merge: merge
