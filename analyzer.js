@@ -77,6 +77,7 @@
     poseFaultWin: [3, 12],    // 同じ人のサーブ姿勢がこの間にもう一度 → 1st フォルト
     poseFaultSameX: 0.1,
     poseMinFrames: 1,         // 「腕が上」がこれ以上のフレームで続いたものだけサーブ候補（ラリー中の一瞬の振りを除く）
+    poseTossQ: 0.2,           // トスのしきい値を動画ごとに: 姿勢のポイントのトスの高さの下位この割合
     poseTossMin: -0.1,        // トスの手の高さ（肩から胴の長さ単位）がこれ未満の腕上げはサーブとみなさない（レシーブの振り抜き）
     poseBandMinFrac: 0.4,     // サーブ位置の帯: 一番多い帯のこの割合以上ある帯のうち、一番下を選ぶ
     poseBand: 0.05,           // サーブ位置（腰の高さ）の最頻値 ± これ以内だけ残す（＝手前のベースライン）
@@ -90,6 +91,16 @@
     rallyMinConf: 0.7,        // 多数決の割合がこれ未満なら展開は null（精度を確かめられていないので控えめに）
     serverMinRun: 3,          // サーブ側の並びで、これ未満の短い途切れは前後に合わせる
     matchGames: 9,            // 試合のゲーム数（9 = 5 ゲーム先取。ファイナルゲームの判定に使う）
+    posePlay: 'auto',         // 姿勢推定の読み方: 'auto'（高さ poseHiResH 以上は再生しながら）/ false（シーク）/ 倍速の数
+    posePlayRate: 4,          // 再生しながら読む時の倍速（ヘッドレス Chrome では 4 倍で 1080p の取りこぼしがほぼ無い）
+    poseHiResH: 900,
+    emitTracks: false,        // true で結果に tracks（フレームごとの選手位置）を付ける（ボール追跡などの外の処理用。アプリでは使わない）
+    poseMotionQuietQ: 0.3,       // 「止まっている」= 姿勢の動きの下位この割合（音声がある時）
+    poseMotionQuietQNoAudio: 0.5, // 音声が無い時（奥のサーブの手がかりが姿勢の動きしか無いので、ゆるめる）
+    poseMotionRise: 1.2,
+    poseMotionPreSec: 2,
+    poseMotionPostSec: 2,
+    poseMotionStarts: true,   // 姿勢から作った動き量でもポイントの開始を探す
     rally: false,             // 展開（クロス等）を計算するか。true で人物検出も動かす（遅い）
     matchDetEvery: 2,         // analyzeMatch: 人物検出を姿勢推定の何枚に 1 回かけるか（2 = 0.5 秒ごと。4 にすると速いが展開の判定が減る）
     swingSpeed: 1.2,          // 0.25 秒で手首が胴の長さ × これ以上動いたらスイング
@@ -601,7 +612,7 @@
     var useB = opts.method === 'stream';
     var run = useB ? streamViaMediaElement(file, p, onProgress).then(function (pts) { pts.meta.method = 'stream'; return pts; })
       : A.catch(function (err) {
-        if (typeof document === 'undefined') throw err;
+        if (typeof document === 'undefined' || opts.noStream) throw err;
         return streamViaMediaElement(file, p, onProgress).then(function (pts) {
           pts.meta.method = 'stream'; pts.meta.decodeError = tooBig ? 'file too big' : String(err && err.message || err);
           return pts;
@@ -771,7 +782,7 @@
         v.muted = true; v.playsInline = true; v.preload = 'auto';
         var url = URL.createObjectURL(file); v.src = url;
         var cv = document.createElement('canvas'), g = cv.getContext('2d');
-        var times = [], frames = [], k = 0;
+        var times = [], frames = [], k = 0, seekMode = 'seek', seekTimer = null;
         v.onerror = function () { URL.revokeObjectURL(url); reject(new Error('映像を読めません')); };
         v.onloadeddata = function () {
           var W = v.videoWidth, H = v.videoHeight;
@@ -782,10 +793,25 @@
           times.sort(function (a, b) { return a - b; });
           times = times.filter(function (t, i) { return i === 0 || t > times[i - 1]; });
           function next() {
-            if (k >= times.length || times[k] > v.duration) { URL.revokeObjectURL(url); resolve({ frames: frames, model: 'MediaPipe PoseLandmarker lite' }); return; }
+            if (k >= times.length || times[k] > v.duration) {
+              URL.revokeObjectURL(url);
+              frames.sort(function (a, b) { return a.t - b.t; });
+              var res = { frames: frames, model: 'MediaPipe PoseLandmarker lite', mode: seekMode };
+              var cov = coverage(frames, windows, step, v.duration);
+              res.coverage = cov;
+              if (cov < (opts.minCoverage2 || 0.3)) {
+                var err = new Error('映像のフレームを十分に読めませんでした（予定の ' + Math.round(cov * 100) + '%）。画面を表示したまま、もう一度解析してください');
+                err.fatal = true; err.coverage = cov; reject(err); return;
+              }
+              resolve(res); return;
+            }
+            // シークの応答（seeked）が seekTimeoutSec 秒来なければ、その時刻は飛ばして次へ（止まったままにしない）
+            clearTimeout(seekTimer);
+            var kNow = k;
+            seekTimer = setTimeout(function () { if (k === kNow) { k++; next(); } }, (opts.seekTimeoutSec || 10) * 1000);
             v.currentTime = times[k];
           }
-          v.onseeked = function () {
+          var grab = function (tNow, idx) {
             var persons = [];
             tiles.forEach(function (tl) {
               var sx = tl[0] * W, sy = tl[1] * H, sw = (tl[2] - tl[0]) * W, sh = (tl[3] - tl[1]) * H;
@@ -803,8 +829,8 @@
                 persons.push({ kp: kp, vis: vis });
               });
             });
-            var fr = { t: times[k], persons: dedupePersons(persons) };
-            if (det && k % (opts.detEvery || 1) === 0) {
+            var fr = { t: tNow, persons: dedupePersons(persons) };
+            if (det && idx % (opts.detEvery || 1) === 0) {
               // 奥の選手用: 画面の帯を細かい枠に分け、拡大して人物の箱を取る（足元 = 箱の下端）
               var people = [];
               (detTiles || [[0, 0.2, 0.35, 0.6], [0.3, 0.2, 0.7, 0.6], [0.65, 0.2, 1, 0.6]]).forEach(function (tl) {
@@ -825,8 +851,82 @@
               fr.people = people.filter(function (p, i) { return people.slice(0, i).every(function (q) { return Math.abs(q.x - p.x) > 0.02 || Math.abs(q.y - p.y) > 0.03; }); });
             }
             frames.push(fr);
-            k++; onProgress(k / times.length); next();
           };
+          // 'auto': 高さ poseHiResH 以上（1080p など）はシークが重いので再生しながら拾う
+          if (opts.play === 'auto') opts.play = H >= (opts.hiResH || 900) ? (opts.playRate || 4) : false;
+          if (opts.play && typeof v.requestVideoFrameCallback === 'function') {
+            // 再生しながら拾う（1080p などでシークが重い時。音は消して rate 倍速）。
+            // 推定が間に合わないフレームは飛ばし、step 秒ごとに最初に来たフレームを使う（時刻は実際のフレームの時刻）。
+            // 画面が非表示（タブの切り替え・画面オフ）になるとフレームが来なくなるので、その間は一時停止し、表示に戻ったら続きから再生する。
+            // 終わった時に取れたフレームが予定の minCoverage 未満なら、抜けた時刻をシークで取り直す。
+            var tEnd = Math.min(v.duration, windows.reduce(function (m, w) { return Math.max(m, w[1]); }, 0));
+            var nextT = Math.max(0, windows.reduce(function (m, w) { return Math.min(m, w[0]); }, Infinity)), idx = 0, done = false;
+            var hiddenPaused = false, lastFrameAt = now(), lastX = 0, rvfcPending = false, rate = opts.play === true ? 4 : +opts.play;
+            var report = function (x, info) { lastX = x; onProgress(x, info); };
+            var cleanupPlay = function () {
+              if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+              clearInterval(watch);
+            };
+            var toSeek = function (why) {
+              // 抜けた時刻（予定の格子のうち、近くにフレームが無いもの）をシークで取り直す
+              cleanupPlay();
+              try { v.pause(); } catch (e) {}
+              times = missingTimes(frames, windows, step, v.duration);
+              k = 0; seekMode = frames.length ? 'play+seek' : 'seek';
+              if (why) report(lastX, { paused: false, refill: true, reason: why, missing: times.length });
+              v.onseeked = function () { grab(times[k], k); k++; onProgress(clamp(lastX + (1 - lastX) * k / Math.max(1, times.length), 0, 1), { refill: true }); next(); };
+              next();
+            };
+            var finishPlay = function () {
+              if (done) return; done = true;
+              var cov = coverage(frames, windows, step, v.duration);
+              if (cov < (opts.minCoverage || 0.6)) { toSeek('frames'); return; }
+              cleanupPlay();
+              try { v.pause(); } catch (e) {}
+              URL.revokeObjectURL(url);
+              resolve({ frames: frames, model: 'MediaPipe PoseLandmarker lite', mode: 'play', coverage: cov });
+            };
+            var onFrame = function (nowMs, md) {
+              rvfcPending = false;
+              if (done) return;
+              lastFrameAt = now();
+              var t = md && md.mediaTime != null ? md.mediaTime : v.currentTime;
+              if (t >= nextT - 1e-3) {
+                var inWin = windows.some(function (w) { return t >= w[0] - 1e-3 && t <= w[1] + 1e-3; });
+                if (inWin) { grab(Math.round(t * 100) / 100, idx++); }
+                nextT = Math.floor(t / step + 1e-6) * step + step;
+                report(clamp(t / tEnd, 0, 1));
+              }
+              if (t >= tEnd - 0.05) { finishPlay(); return; }
+              rvfcPending = true; v.requestVideoFrameCallback(onFrame);
+            };
+            var isHidden = function () { return typeof document !== 'undefined' && document.visibilityState === 'hidden'; };
+            var onVis = function () {
+              if (done) return;
+              if (isHidden()) {
+                if (!hiddenPaused) { hiddenPaused = true; try { v.pause(); } catch (e) {} report(lastX, { paused: true, reason: 'hidden' }); }
+              } else if (hiddenPaused) {
+                hiddenPaused = false; lastFrameAt = now(); report(lastX, { paused: false });
+                if (!rvfcPending) { rvfcPending = true; v.requestVideoFrameCallback(onFrame); }
+                v.playbackRate = rate;
+                v.play().catch(function () { toSeek('play'); });
+              }
+            };
+            // 見張り: 表示中なのにフレームが stallSec 秒来ない（端末が再生を止めた等）→ 残りはシークで
+            var watch = setInterval(function () {
+              if (done || hiddenPaused) return;
+              if (now() - lastFrameAt > (opts.stallSec || 8) * 1000) { done = true; toSeek('stall'); }
+            }, 1000);
+            if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+            v.onended = finishPlay;
+            v.currentTime = nextT;
+            v.playbackRate = rate;
+            rvfcPending = true; v.requestVideoFrameCallback(onFrame);
+            if (isHidden()) { hiddenPaused = true; report(0, { paused: true, reason: 'hidden' }); return; }
+            v.play().catch(function (e) { cleanupPlay(); URL.revokeObjectURL(url); reject(new Error('映像を再生できません: ' + e.message)); });
+            return;
+          }
+          v.onseeked = function () { grab(times[k], k); k++; onProgress(k / times.length); next(); };
           next();
         };
       });
@@ -900,7 +1000,7 @@
       }
     });
     return serves.map(function (e) {
-      return { t: e.t, x: Math.round(e.x * 1000) / 1000, y: Math.round(e.y * 1000) / 1000, n: e.n, move: e.move, still: e.still, toss: e.toss, second: e.second, isSecond: !!e.isSecond };
+      return { t: e.t, x: Math.round(e.x * 1000) / 1000, y: Math.round(e.y * 1000) / 1000, n: e.n, s: Math.round(e.s * 100) / 100, move: e.move, still: e.still, toss: e.toss, second: e.second, isSecond: !!e.isSecond };
     });
   }
 
@@ -1106,6 +1206,51 @@
     return res.map(function (r) { return { side: r.side, role: r.role }; });
   }
 
+  /**
+   * フレームごとの選手位置（ボール追跡など外の処理用。emitTracks: true の時だけ）。純粋関数。
+   * 戻り値: [{ t, near: [{ foot:[x,y], hip:[x,y], kp:{名前:[x,y,見えている度合い]} }], other: [...同じ形（ネットより奥・コート外）], far: [{ foot:[x,y], h }] }]
+   *   座標はすべて画面の幅・高さに対する割合（0〜1）。near = 足元がネットの線より手前の人（手前側で足元が下＝カメラに近い順に最大 2 人）。
+   *   far = 人物検出の箱（rally: true の時だけ。足元 = 箱の下端、h = 箱の高さ）。
+   */
+  function tracksFromFrames(frames, court) {
+    court = court || COURT_GUESS;
+    return (frames || []).map(function (f) {
+      var ps = (f.persons || []).map(function (q) {
+        var k = q.kp, la = k.la, ra = k.ra;
+        var foot = [Math.round((la[0] + ra[0]) / 2 * 1000) / 1000, Math.max(la[1], ra[1])];
+        return { foot: foot, hip: [Math.round((k.lh[0] + k.rh[0]) / 2 * 1000) / 1000, Math.round((k.lh[1] + k.rh[1]) / 2 * 1000) / 1000], kp: k };
+      });
+      var near = ps.filter(function (q) { return q.foot[1] > court.netY; }).sort(function (a, b) { return b.foot[1] - a.foot[1]; });
+      var other = near.slice(2).concat(ps.filter(function (q) { return q.foot[1] <= court.netY; }));
+      var tr = { t: f.t, near: near.slice(0, 2), other: other };
+      if (f.people) tr.far = f.people.map(function (q) { return { foot: [q.x, q.y], h: q.h }; });
+      return tr;
+    });
+  }
+
+  /**
+   * 姿勢の列 → 動き量の列（純粋関数）。各フレームの人の腰が前のフレームからどれだけ動いたか（胴の長さ単位）の合計を、
+   * step 秒の格子に並べ直す。映像を 2 回読まずに motionStarts（止まる→動き出す）を使うため。
+   */
+  function motionFromPoses(frames, step) {
+    step = step || 0.5;
+    var raw = [];
+    for (var i = 1; i < (frames || []).length; i++) {
+      var a = frames[i - 1], b = frames[i], dt = b.t - a.t;
+      if (!(dt > 0) || dt > 1.5) continue;
+      var sum = 0;
+      b.persons.forEach(function (ps) {
+        var k = ps.kp, x = (k.lh[0] + k.rh[0]) / 2, y = (k.lh[1] + k.rh[1]) / 2, torso = Math.abs((k.ls[1] + k.rs[1]) / 2 - y);
+        if (!(torso > 0.005)) return;
+        var d = Infinity;
+        a.persons.forEach(function (o) { d = Math.min(d, Math.hypot((o.kp.lh[0] + o.kp.rh[0]) / 2 - x, (o.kp.lh[1] + o.kp.rh[1]) / 2 - y)); });
+        if (d < 0.08) sum += d / torso / dt * 0.25; // 0.25 秒あたりにそろえる
+      });
+      raw.push({ t: b.t, motion: sum });
+    }
+    return raw.length ? resample(raw, step, raw[raw.length - 1].t) : [];
+  }
+
   /** 手前の選手の 0.25 秒あたりの最大の横移動（胴の長さ単位）。サーブの 1〜6 秒後（ラリーなら走る・踏み込む） */
   function nearMoveAfter(frames, t, court, p) {
     var fr = (frames || []).filter(function (f) { return f.t >= t + 0.75 && f.t <= t + 6; }), best = 0;
@@ -1132,7 +1277,11 @@
     p = merge(DEFAULTS, p);
     var court = data.court || COURT_GUESS, frames = data.frames || [];
     var pc = merge(p, { court: court });
-    var base = fusePoints([], data.candList || [], p);
+    // 区切りの候補: 音声の強い衝撃音 ＋ 手前の選手の「止まる→動き出す」（音声の無い動画でも奥のサーブのポイントを拾うため）
+    // 姿勢の動きは映像の動き量より静かな所が多いので、判定条件は別に持つ（poseMotion*）
+    var noAudio = !(data.candList && data.candList.length);
+    var pm = merge(p, { motionQuietQ: noAudio ? p.poseMotionQuietQNoAudio : p.poseMotionQuietQ, motionRise: p.poseMotionRise, motionPreSec: p.poseMotionPreSec, motionPostSec: p.poseMotionPostSec });
+    var base = fusePoints(p.poseMotionStarts ? motionFromPoses(frames, 0.5) : [], data.candList || [], pm);
     var serves = servesFromPoses(frames, p);
     var pts = mergePosePoints(base, pointsFromPoses(serves, p), p);
     var strong = (data.candList || []).slice();
@@ -1180,12 +1329,17 @@
     });
     // サーブ側: 手前のサーブ姿勢の有無を並べてならす（奥のサーブは見えないので、姿勢が無い = 奥）
     // 手前のサーブの証拠 = サーブ姿勢があり、トスの手も上がっている（レシーブの振り抜きと区別）
-    var sm = smoothServers(out.map(function (q) { return { nearEvidence: q.detail.by === 'pose' && !(q.detail.toss < p.poseTossMin) }; }), p);
+    // トスの基準は動画ごとに変える: 姿勢のポイントのトスの高さの下位 poseTossQ をしきい値にする（固定値 poseTossMin より厳しくはしない）
+    var tosses = out.filter(function (q) { return q.detail.by === 'pose' && q.detail.toss != null; }).map(function (q) { return q.detail.toss; });
+    var tossCut = tosses.length >= 8 ? Math.min(p.poseTossMin, quantile(tosses, p.poseTossQ)) : p.poseTossMin;
+    var sm = smoothServers(out.map(function (q) { return { nearEvidence: q.detail.by === 'pose' && !(q.detail.toss < tossCut) }; }), p);
     out.forEach(function (q, i) {
       q.server = sm[i];
       if (q.server === 'far') { q.firstIn = null; q.df = null; }
     });
-    return { duration: data.duration || null, points: out, players: { near: near, far: [] } };
+    var result = { duration: data.duration || null, points: out, players: { near: near, far: [] } };
+    if (p.emitTracks) result.tracks = tracksFromFrames(frames, court);
+    return result;
   }
 
   // ===================== サーブ側（near / far）の推定 =====================
@@ -1274,6 +1428,25 @@
     return out;
   }
 
+  /** 予定の格子（windows を step 秒ごと）のうち、近く（step × 0.75 以内）にフレームがある割合 */
+  function coverage(frames, windows, step, dur) {
+    var miss = missingTimes(frames, windows, step, dur), total = gridTimes(windows, step, dur).length;
+    return total ? Math.round((1 - miss.length / total) * 1000) / 1000 : 1;
+  }
+  function gridTimes(windows, step, dur) {
+    var ts = [];
+    windows.forEach(function (w) { for (var t = Math.max(0, w[0]); t <= Math.min(w[1], dur) + 1e-6; t += step) ts.push(Math.round(t * 100) / 100); });
+    return ts;
+  }
+  /** 予定の格子のうち、近くにフレームが無い時刻（純粋関数） */
+  function missingTimes(frames, windows, step, dur) {
+    var got = frames.map(function (f) { return f.t; }).sort(function (a, b) { return a - b; }), j = 0;
+    return gridTimes(windows, step, dur).filter(function (t) {
+      while (j < got.length && got[j] < t - step * 0.75) j++;
+      return !(j < got.length && Math.abs(got[j] - t) <= step * 0.75);
+    });
+  }
+
   /** 枠の重なりで同じ人が 2 回出たら、見えている度合いの高い方を残す */
   function dedupePersons(ps) {
     ps.sort(function (a, b) { return b.vis - a.vis; });
@@ -1287,6 +1460,29 @@
   function hipCenter(kp) { return [(kp.lh[0] + kp.rh[0]) / 2, (kp.lh[1] + kp.rh[1]) / 2]; }
 
   /**
+   * 動画に音声トラックがあるか（true / false / null=分からない）。音を消して 0.6 秒だけ再生し、
+   * Chrome の webkitAudioDecodedByteCount・Firefox の mozHasAudio・Safari の audioTracks を見る。
+   */
+  function hasAudioTrack(file) {
+    if (typeof document === 'undefined') return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var v = document.createElement('video'), url = URL.createObjectURL(file), done = false;
+      v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = url;
+      function fin(x) { if (done) return; done = true; try { v.pause(); } catch (e) {} URL.revokeObjectURL(url); resolve(x); }
+      v.onerror = function () { fin(null); };
+      v.onloadedmetadata = function () {
+        if (typeof v.mozHasAudio === 'boolean') return fin(v.mozHasAudio);
+        if (v.audioTracks && typeof v.audioTracks.length === 'number') return fin(v.audioTracks.length > 0);
+        if (typeof v.webkitAudioDecodedByteCount !== 'number') return fin(null);
+        v.play().then(function () {
+          setTimeout(function () { fin(v.webkitAudioDecodedByteCount > 0 ? true : (v.webkitVideoDecodedByteCount > 0 ? false : null)); }, 600);
+        }).catch(function () { fin(null); });
+      };
+      setTimeout(function () { fin(null); }, 5000);
+    });
+  }
+
+  /**
    * 動画 → 自動スタッツ（アプリの「自動スタッツ」画面用）。
    * opts: { onProgress(0..1), court: {nearL,nearR,farL,farR,netY}（画面の割合。無ければ目安）, ...DEFAULTS }
    * 戻り値: { duration, meta:{version, poseError?, ...}, points:[{start,end,serveAt,server,firstIn,df,rallyShots,rally,conf}], players:{near,far} }
@@ -1296,17 +1492,27 @@
     opts = opts || {};
     var onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : function () {};
     var p = merge(DEFAULTS, opts), t0 = now();
-    return detectPoints(file, Object.assign({}, opts, { useVideo: false, onProgress: function (x) { onProgress(0.1 * x); } })).then(function (ap) {
-      var meta = { version: '0.6.0-match', audioMs: Math.round(now() - t0), duration: ap.meta.duration || null };
+    // 音声: 一括デコードだけ試す。音声の無い動画・大きすぎる動画では、再生しながらの取り込み（遅い）はせず、音声なしで進める
+    // 音声トラックが無いと分かれば、ファイル全体をメモリに読む一括デコードもしない（1080p の大きな動画で数百 MB の節約）
+    var audio = hasAudioTrack(file).then(function (has) {
+      if (has === false) throw new Error('音声トラックがありません');
+      return detectPoints(file, Object.assign({}, opts, { useVideo: false, noStream: true, onProgress: function (x) { onProgress(0.1 * x); } }));
+    }).catch(function (e) { var r = []; r.meta = { candList: [], audioError: String(e && e.message || e) }; return r; });
+    return audio.then(function (ap) {
+      var meta = { version: '0.7.0-match', audioMs: Math.round(now() - t0), duration: ap.meta.duration || null };
+      if (ap.meta.audioError) meta.audioError = ap.meta.audioError;
       // 人物検出（奥の選手の位置）は展開のためだけなので、rally: true の時だけ
-      return analyzePoses(file, [[0, Infinity]], { step: p.poseStep, people: !!p.rally, detEvery: p.matchDetEvery, onProgress: function (x) { onProgress(0.1 + 0.9 * x); } })
+      return analyzePoses(file, [[0, Infinity]], { step: p.poseStep, people: !!p.rally, detEvery: p.matchDetEvery, play: p.posePlay, playRate: p.posePlayRate, hiResH: p.poseHiResH, onProgress: function (x, info) { onProgress(0.1 + 0.9 * x, info); } })
         .then(function (res) {
+          if (!meta.duration && res.frames.length) meta.duration = res.frames[res.frames.length - 1].t;
           var r = matchFromData({ duration: meta.duration, candList: ap.meta.candList, frames: res.frames, court: opts.court }, p);
-          meta.poseFrames = res.frames.length; meta.model = res.model + (p.rally ? ' + EfficientDet-Lite0' : '');
+          if (!r.points.length && meta.duration > 120) meta.warning = 'ポイントが 1 つも見つかりませんでした（フレームは予定の ' + Math.round((res.coverage == null ? 1 : res.coverage) * 100) + '% 取れています。手前の選手が写っているか確かめてください）';
+          meta.poseFrames = res.frames.length; meta.poseMode = res.mode || 'seek'; meta.poseCoverage = res.coverage; meta.model = res.model + (p.rally ? ' + EfficientDet-Lite0' : '');
           meta.totalMs = Math.round(now() - t0); meta.courtGiven = !!opts.court;
           r.meta = meta; onProgress(1); return r;
         })
         .catch(function (e) {
+          if (e && e.fatal) throw e; // フレームを読めなかった: 0 件を返さず、理由つきのエラーにする
           meta.poseError = String(e && e.message || e);
           // v0.3（動き量＋音声）で区切りだけ出す
           return detectPoints(file, Object.assign({}, opts, { usePose: false, onProgress: function (x) { onProgress(0.1 + 0.9 * x); } })).then(function (pts) {
@@ -1350,6 +1556,10 @@
     swingsFromPoses: swingsFromPoses,
     rolesFromFrames: rolesFromFrames,
     matchFromData: matchFromData,
+    missingTimes: missingTimes,
+    coverage: coverage,
+    motionFromPoses: motionFromPoses,
+    tracksFromFrames: tracksFromFrames,
     smoothServers: smoothServers,
     serversFromWinners: serversFromWinners,
     applyWinners: applyWinners,

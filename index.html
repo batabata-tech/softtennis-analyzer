@@ -360,7 +360,7 @@ function vAutoNew(){
   const today=new Date().toISOString().slice(0,10);
   const ok=!!window.STNAnalyzer;
   $('#app').innerHTML=`<div class="card"><h2>試合動画を選ぶ</h2>
-   <p class="hint">ベースライン後方から撮った試合動画を選ぶと、自動でポイント・サーブ・展開などを数えます。動画はこの端末の中だけで解析し、外には送りません。30分の動画でPCなら3〜10分かかります（初回は解析用のAIモデル約22MBを読み込みます）。</p>
+   <p class="hint">ベースライン後方から撮った試合動画を選ぶと、自動でポイント・サーブ・展開などを数えます。動画はこの端末の中だけで解析し、外には送りません。30分の動画でPCなら5〜15分かかります（初回は解析用のAIモデル約22MBを読み込みます）。</p>
    <input type="file" id="af" accept="video/*">
    <div id="courtBox" hidden style="margin-top:10px"><h2>コートの位置を教えてください（1回だけ）</h2>
     <p class="hint" id="courtMsg"></p>
@@ -391,12 +391,12 @@ function vAutoNew(){
     if(!$('#courtBox').hidden&&pts.length>0&&pts.length<5)return alert('コートの位置をあと '+(5-pts.length)+' か所タップするか、「飛ばす」を押してください');
     const useCourt=!$('#courtBox').hidden&&pts.length===5?court:null;
     const b=$('#ago');b.disabled=true;$('#af').disabled=true;
-    const pr=x=>{$('#aprog').innerHTML=`解析中… ${Math.round(x*100)}%<div class="bar" style="margin-top:6px"><i style="width:${x*100}%;background:var(--g)"></i></div>画面を開いたままにしてください。`};pr(0);
+    let lastX=0;const pr=(x,info)=>{if(x!=null)lastX=x;const st=info&&info.paused?'<b style="color:#e65100">⏸ 一時停止中：画面を表示すると続きから再開します</b>':info&&info.refill?'読み取れなかった部分を読み直しています…':'画面を開いたままにしてください（ほかのアプリに切り替えたり画面を消したりすると一時停止します）。';$('#aprog').innerHTML=`解析中… ${Math.round(lastX*100)}%<div class="bar" style="margin-top:6px"><i style="width:${lastX*100}%;background:var(--g)"></i></div>${st}`};pr(0);
     try{
       const A=window.STNAnalyzer;
       const r=A.analyzeMatch?await A.analyzeMatch(f,{onProgress:pr,court:useCourt||undefined,matchDetEvery:4}):await A.detectPoints(f,{onProgress:pr});
       const m={id:Date.now().toString(36),kind:'auto',date:$('#a-date').value,event:$('#a-ev').value.trim(),opTeam:$('#a-op').value.trim(),video:{name:f.name},court:useCourt,us:$('#a-us').value,games:+$('#a-g').value,auto:normAuto(r)};
-      matches.push(m);save();setVideo(m,f);
+      matches.push(m);save();setVideo(m,f);if(r&&r.meta&&r.meta.warning)alert('注意: '+r.meta.warning);else if(!m.auto.points.length)alert('ポイントが見つかりませんでした。動画がベースライン後方から撮った試合か確かめてください。');
       vid().addEventListener('loadedmetadata',()=>{if(!m.auto.duration){m.auto.duration=vid().duration;save();if(view.id===m.id)render()}},{once:true});
       go({name:'auto',id:m.id});
     }catch(e){alert('自動分析に失敗しました: '+e.message);b.disabled=false;$('#af').disabled=false;$('#aprog').textContent=''}
